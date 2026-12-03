@@ -9,3 +9,7 @@ namespaces:
   metadata: true
   labels: true
   assets: true
+  # Dokter fork
+  keywords: true
+  budgets: true
+  changes: true

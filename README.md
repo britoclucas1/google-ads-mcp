@@ -1,3 +1,25 @@
+# Google Ads MCP Server — fork da Dokter Digital
+
+Este fork (ramo `dokter`, a partir da v0.0.6) acrescenta ferramentas de escrita para a rotina
+da agência, todas no fluxo Propose & Confirm do servidor (`validate_only=True` por padrão,
+depois `validate_only=False` com o `checksum`):
+
+- `keywords_add_negative_keywords`: negativas na campanha ou no grupo (exata, frase ou ampla);
+  ignora e informa as que já existem.
+- `keywords_set_keyword_status`: pausar e reativar palavras-chave (`{ad_group_id}~{criterion_id}`),
+  com o status antes e depois.
+- `budgets_propose_campaign_daily_budget`: só **propõe** o novo orçamento diário (atual, novo e %);
+  aplica apenas com `validate_only=False`, o `checksum` **e** `confirm_apply=True`. Recusa
+  orçamento compartilhado.
+- `changes_list_recent_changes`: lê o registro de alterações.
+
+O checksum fica preso ao estado lido na proposta (status, valor atual): se a conta mudou antes da
+confirmação, nada é aplicado. Cada alteração aplicada vira uma linha JSON em
+`GOOGLE_ADS_MCP_CHANGE_LOG` (padrão `/var/log/google-ads-mcp/alteracoes.jsonl`): data UTC e BRT,
+conta, item, antes, depois, resultado e usuário.
+
+---
+
 # Google Ads MCP Server
 
 This repo contains the source code for running an
