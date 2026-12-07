@@ -64,3 +64,46 @@ def with_summary(proposal_json: str, summary: str, **extra: Any) -> str:
 
 def micros_to_amount(micros: int) -> str:
     return f"{micros / 1_000_000:.2f}"
+
+
+def parse_pair(raw: Any, what: str) -> str:
+    """'{parent_id}~{child_id}' with digits on both sides, or a ToolError."""
+    parts = str(raw).strip().split("~")
+    if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
+        raise ToolError(
+            f"Error: '{raw}' is not in '{what}' format."
+        )
+    return f"{parts[0].strip()}~{parts[1].strip()}"
+
+
+def unique_ids(values: Any, field: str) -> list[str]:
+    """Digits-only ids, in order, without repetition."""
+    out: list[str] = []
+    for raw in values or []:
+        value = require_id(raw, field)
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def amount_to_micros(amount: Any, field: str) -> int:
+    """Positive amount in the account currency, rounded to cents, in micros."""
+    from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+    try:
+        value = Decimal(str(amount)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise ToolError(
+            f"Error: '{amount}' is not a valid amount for '{field}' (use e.g. 2 or 1.50)."
+        ) from exc
+    if value <= 0:
+        raise ToolError(f"Error: '{field}' must be greater than zero.")
+    return int(value * 1_000_000)
+
+
+def percent_change(before_micros: int, after_micros: int) -> str:
+    if not before_micros:
+        return "n/a"
+    return f"{(after_micros - before_micros) / before_micros * 100:+.1f}%"

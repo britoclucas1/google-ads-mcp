@@ -40,6 +40,8 @@ ALL_CATEGORIES = [
     "changes",
     "recommendations",
     "shared_sets",
+    "campaigns",
+    "bids",
 ]
 
 

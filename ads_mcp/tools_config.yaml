@@ -15,3 +15,5 @@ namespaces:
   changes: true
   recommendations: true
   shared_sets: true
+  campaigns: true
+  bids: true

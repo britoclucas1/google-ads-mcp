@@ -33,7 +33,8 @@ def list_recent_changes(
     """Lists the changes this server applied, newest first.
 
     Covers negatives, keyword status, new keywords, negative keyword lists (created,
-    terms added, applied to campaigns), dismissed recommendations and budgets.
+    terms added, applied to campaigns), dismissed recommendations, asset links,
+    campaign/ad group/ad status, CPC bids, campaign bid targets and budgets.
 
     Only changes made through this server's write tools are listed (date in UTC and
     Brasília time, account, item, before, after, user). Proposals that were never

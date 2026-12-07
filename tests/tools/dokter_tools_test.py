@@ -27,7 +27,7 @@ from google.ads.googleads.client import GoogleAdsClient
 from google.auth.credentials import AnonymousCredentials
 
 from ads_mcp import change_log
-from ads_mcp.tools import budgets, changes, keywords, recommendations, shared_sets
+from ads_mcp.tools import asset_links, bids, budgets, campaigns, changes, keywords, recommendations, shared_sets
 
 CID = "1234567890"
 
@@ -76,6 +76,12 @@ class _Base(unittest.TestCase):
                 "CampaignBudgetService",
                 "RecommendationService",
                 "CampaignSharedSetService",
+                "CampaignAssetService",
+                "AdGroupAssetService",
+                "CustomerAssetService",
+                "CampaignService",
+                "AdGroupService",
+                "AdGroupAdService",
             )
         }
         self.client.get_service.side_effect = lambda name, **kw: self.services[
@@ -895,3 +901,254 @@ class AddKeywordsTest(_Base):
         self.assertFalse(b("aula de desenho", "desenho", "EXACT"))
         self.assertTrue(b("Desenho", "desenho", "EXACT"))
         self.assertFalse(b("mecânica", "mecanica", "PHRASE"))
+
+
+# --- Pacote 2 (07/12/2026): extensões, status e lances ---------------------
+
+
+def _asset(aid, atype="SITELINK", text="Contato"):
+    return NS(asset=NS(
+        id=int(aid), type_=_enum(atype), name="",
+        sitelink_asset=NS(link_text=text if atype == "SITELINK" else ""),
+        callout_asset=NS(callout_text=text if atype == "CALLOUT" else ""),
+        structured_snippet_asset=NS(header=""), call_asset=NS(phone_number=""),
+        text_asset=NS(text=text if atype == "TEXT" else ""),
+    ))
+
+
+def _camp_link(camp, aid, ft="SITELINK", status="ENABLED"):
+    return NS(campaign=NS(id=int(camp)), asset=NS(id=int(aid)),
+              campaign_asset=NS(field_type=_enum(ft), status=_enum(status)))
+
+
+class AssetLinksTest(_Base):
+
+    def test_enable_creates_missing_reenables_paused_skips_enabled(self):
+        self.queries(
+            [_asset(1), _asset(2), _asset(3, "CALLOUT", "Aula grátis")],
+            [_campaign("9")],
+            [_camp_link(9, 1), _camp_link(9, 2, status="PAUSED")],
+        )
+        out = json.loads(asset_links.set_asset_links(
+            customer_id=CID, level="CAMPAIGN", asset_ids=[1, 2, 3], target_ids=["9"]))
+        self.assertEqual(len(out["already_in_status"]), 1)
+        self.assertIn("ligar 1 extensão(ões) nova(s) e reativar 1", out["summary"])
+        befores = [i["original_value_readable"] for i in out["change_items"]]
+        self.assertEqual(befores, ["PAUSED", "(não ligada)"])
+        request = self.services["CampaignAssetService"].mutate_campaign_assets.call_args.kwargs["request"]
+        self.assertTrue(request.validate_only)
+        upd, new = request.operations
+        self.assertEqual(upd.update.resource_name, f"customers/{CID}/campaignAssets/9~2~SITELINK")
+        self.assertEqual(list(upd.update_mask.paths), ["status"])
+        self.assertEqual(new.create.campaign, f"customers/{CID}/campaigns/9")
+        self.assertEqual(new.create.field_type, self.real.enums.AssetFieldTypeEnum.CALLOUT)
+        self.assertEqual(self.log(), [])
+
+    def test_pause_skips_not_linked_and_never_removes(self):
+        self.queries([_asset(1), _asset(2)], [_campaign("9")], [_camp_link(9, 1)])
+        out = json.loads(asset_links.set_asset_links(
+            customer_id=CID, level="CAMPAIGN", asset_ids=[1, 2], target_ids=["9"], status="PAUSED"))
+        self.assertEqual(len(out["not_linked"]), 1)
+        request = self.services["CampaignAssetService"].mutate_campaign_assets.call_args.kwargs["request"]
+        self.assertEqual(len(request.operations), 1)
+        self.assertEqual(request.operations[0].update.status,
+                         self.real.enums.AssetLinkStatusEnum.PAUSED)
+        self.assertFalse(request.operations[0].remove)
+
+    def test_image_needs_field_type_and_removed_campaign_refused(self):
+        self.queries([_asset(5, "IMAGE")])
+        with self.assertRaisesRegex(ToolError, "needs 'field_type'"):
+            asset_links.set_asset_links(customer_id=CID, level="CAMPAIGN", asset_ids=[5], target_ids=["9"])
+        self.queries([_asset(1)], [_campaign("9", status="REMOVED")])
+        with self.assertRaisesRegex(ToolError, "was removed"):
+            asset_links.set_asset_links(customer_id=CID, level="CAMPAIGN", asset_ids=[1], target_ids=["9"])
+
+    def test_apply_logs_and_checksum_breaks_if_link_changed(self):
+        rows = ([_asset(1)], [_campaign("9")], [])
+        self.queries(*rows, *rows, [_asset(1)], [_campaign("9")], [_camp_link(9, 1, status="PAUSED")])
+        args = dict(customer_id=CID, level="CAMPAIGN", asset_ids=[1], target_ids=["9"])
+        checksum = json.loads(asset_links.set_asset_links(**args))["checksum"]
+        svc = self.services["CampaignAssetService"]
+        svc.mutate_campaign_assets.return_value = _resp(f"customers/{CID}/campaignAssets/9~1~SITELINK")
+        asset_links.set_asset_links(**args, validate_only=False, checksum=checksum)
+        self.assertEqual(self.log()[0]["antes"], {"ligacao": "(não ligada)"})
+        self.assertEqual(self.log()[0]["depois"], {"ligacao": "ENABLED"})
+        # Alguém ligou e pausou no meio: o mesmo checksum não vale mais.
+        with self.assertRaisesRegex(ToolError, "checksum"):
+            asset_links.set_asset_links(**args, validate_only=False, checksum=checksum)
+        self.assertEqual(len(self.log()), 1)
+
+
+class SetStatusTest(_Base):
+
+    def test_pause_campaign_skips_paused_and_logs(self):
+        rows = [_campaign("1", "A"), _campaign("2", "B", status="PAUSED")]
+        self.queries(rows, rows)
+        args = dict(customer_id=CID, level="CAMPAIGN", ids=["1", "2"], status="PAUSED")
+        out = json.loads(campaigns.set_status(**args))
+        self.assertEqual(len(out["change_items"]), 1)
+        self.assertEqual(out["change_items"][0]["original_value_readable"], "ENABLED")
+        self.assertIn("interrompe todos os anúncios", out["summary"])
+        svc = self.services["CampaignService"]
+        req = svc.mutate_campaigns.call_args.kwargs["request"]
+        self.assertTrue(req.validate_only)
+        self.assertEqual(req.operations[0].update.resource_name, f"customers/{CID}/campaigns/1")
+        self.assertEqual(list(req.operations[0].update_mask.paths), ["status"])
+        svc.mutate_campaigns.return_value = _resp(f"customers/{CID}/campaigns/1")
+        campaigns.set_status(**args, validate_only=False, checksum=out["checksum"])
+        self.assertEqual(self.log()[0]["depois"], {"status": "PAUSED"})
+
+    def test_ad_uses_pair_ids_and_refuses_removed(self):
+        ad = lambda st: [NS(
+            ad_group_ad=NS(status=_enum(st), ad=NS(id=55, type_=_enum("RESPONSIVE_SEARCH_AD"),
+                           responsive_search_ad=NS(headlines=[NS(text="Aula grátis")]))),
+            ad_group=NS(id=7, name="Robótica"), campaign=NS(name="NOV26"))]
+        self.queries(ad("PAUSED"))
+        out = json.loads(campaigns.set_status(customer_id=CID, level="AD", ids=["7~55"], status="ENABLED"))
+        self.assertIn('"Aula grátis"', out["change_items"][0]["primary_key_readable"])
+        req = self.services["AdGroupAdService"].mutate_ad_group_ads.call_args.kwargs["request"]
+        self.assertEqual(req.operations[0].update.resource_name, f"customers/{CID}/adGroupAds/7~55")
+        self.queries(ad("REMOVED"))
+        with self.assertRaisesRegex(ToolError, "was removed"):
+            campaigns.set_status(customer_id=CID, level="AD", ids=["7~55"], status="ENABLED")
+        with self.assertRaisesRegex(ToolError, "format"):
+            campaigns.set_status(customer_id=CID, level="AD", ids=["55"], status="ENABLED")
+
+    def test_checksum_breaks_if_status_changed(self):
+        # Proposta: pausar 1 e 2 (ativas). Na confirmação a 2 já foi pausada à mão.
+        self.queries(
+            [_campaign("1", "A"), _campaign("2", "B")],
+            [_campaign("1", "A"), _campaign("2", "B", status="PAUSED")],
+        )
+        args = dict(customer_id=CID, level="CAMPAIGN", ids=["1", "2"], status="PAUSED")
+        checksum = json.loads(campaigns.set_status(**args))["checksum"]
+        svc = self.services["CampaignService"]
+        svc.mutate_campaigns.reset_mock()
+        with self.assertRaisesRegex(ToolError, "checksum"):
+            campaigns.set_status(**args, validate_only=False, checksum=checksum)
+        svc.mutate_campaigns.assert_not_called()
+        self.assertEqual(self.log(), [])
+
+
+def _ag_bid(agid=7, micros=1_500_000, strategy="MANUAL_CPC"):
+    return NS(ad_group=NS(id=agid, name="Robótica", status=_enum("ENABLED"), cpc_bid_micros=micros),
+              campaign=NS(name="NOV26", bidding_strategy_type=_enum(strategy)),
+              customer=NS(currency_code="BRL"))
+
+
+def _kw_bid(own=0, effective=1_500_000):
+    return NS(
+        ad_group_criterion=NS(
+            resource_name=f"customers/{CID}/adGroupCriteria/7~99",
+            keyword=NS(text="aula de robótica", match_type=_enum("PHRASE")),
+            status=_enum("ENABLED"), negative=False, type_=_enum("KEYWORD"),
+            cpc_bid_micros=own, effective_cpc_bid_micros=effective),
+        ad_group=NS(id=7, name="Robótica"),
+        campaign=NS(name="NOV26", bidding_strategy_type=_enum("MANUAL_CPC")),
+        customer=NS(currency_code="BRL"))
+
+
+class CpcBidsTest(_Base):
+
+    def test_propose_ad_group_cpc(self):
+        self.queries([_ag_bid()])
+        out = json.loads(bids.propose_cpc_bids(customer_id=CID, level="AD_GROUP", ids=["7"], new_cpc=2))
+        self.assertIn("nada foi alterado", out["summary"])
+        self.assertIn("+33.3%", out["summary"])
+        item = out["change_items"][0]
+        self.assertEqual((item["original_value_readable"], item["value_readable"]), ("1.50", "2.00"))
+        req = self.services["AdGroupService"].mutate_ad_groups.call_args.kwargs["request"]
+        self.assertTrue(req.validate_only)
+        self.assertEqual(req.operations[0].update.cpc_bid_micros, 2_000_000)
+        self.assertEqual(self.log(), [])
+
+    def test_keyword_without_own_bid_shows_inherited(self):
+        self.queries([_kw_bid()])
+        out = json.loads(bids.propose_cpc_bids(customer_id=CID, level="KEYWORD", ids=["7~99"], new_cpc=1.8))
+        self.assertEqual(out["change_items"][0]["original_value_readable"], "1.50 (herdado do grupo)")
+
+    def test_refuses_automated_strategy(self):
+        self.queries([_ag_bid(strategy="TARGET_SPEND")])
+        with self.assertRaisesRegex(ToolError, "Maximizar cliques"):
+            bids.propose_cpc_bids(customer_id=CID, level="AD_GROUP", ids=["7"], new_cpc=2)
+        self.services["AdGroupService"].mutate_ad_groups.assert_not_called()
+
+    def test_apply_needs_confirm_apply_before_any_call(self):
+        with self.assertRaisesRegex(ToolError, "confirm_apply=True"):
+            bids.propose_cpc_bids(customer_id=CID, level="AD_GROUP", ids=["7"], new_cpc=2,
+                                  validate_only=False, checksum="x")
+        self.services["GoogleAdsService"].search_stream.assert_not_called()
+
+    def test_apply_with_confirmation_logs(self):
+        self.queries([_ag_bid()], [_ag_bid()])
+        args = dict(customer_id=CID, level="AD_GROUP", ids=["7"], new_cpc=2)
+        checksum = json.loads(bids.propose_cpc_bids(**args))["checksum"]
+        svc = self.services["AdGroupService"]
+        svc.mutate_ad_groups.return_value = _resp(f"customers/{CID}/adGroups/7")
+        bids.propose_cpc_bids(**args, validate_only=False, checksum=checksum, confirm_apply=True)
+        entry = self.log()[0]
+        self.assertEqual(entry["antes"], {"cpc": "1.50", "moeda": "BRL"})
+        self.assertEqual(entry["depois"], {"cpc": "2.00", "moeda": "BRL"})
+
+    def test_checksum_breaks_if_bid_changed(self):
+        self.queries([_ag_bid()], [_ag_bid(micros=1_700_000)])
+        args = dict(customer_id=CID, level="AD_GROUP", ids=["7"], new_cpc=2)
+        checksum = json.loads(bids.propose_cpc_bids(**args))["checksum"]
+        with self.assertRaisesRegex(ToolError, "checksum"):
+            bids.propose_cpc_bids(**args, validate_only=False, checksum=checksum, confirm_apply=True)
+        self.assertEqual(self.log(), [])
+
+
+def _camp_bid(strategy="TARGET_SPEND", ceiling=0, mc_cpa=0, portfolio=""):
+    return [NS(
+        campaign=NS(id=9, name="NOV26", status=_enum("ENABLED"),
+                    bidding_strategy_type=_enum(strategy), bidding_strategy=portfolio,
+                    maximize_conversions=NS(target_cpa_micros=mc_cpa),
+                    target_cpa=NS(target_cpa_micros=0),
+                    target_spend=NS(cpc_bid_ceiling_micros=ceiling)),
+        customer=NS(currency_code="BRL"))]
+
+
+class CampaignBidTargetTest(_Base):
+
+    def test_max_cpc_limit_on_maximize_clicks(self):
+        self.queries(_camp_bid(ceiling=3_000_000))
+        out = json.loads(bids.propose_campaign_bid_target(
+            customer_id=CID, campaign_id=9, target="MAX_CPC_LIMIT", new_amount=2.5))
+        self.assertEqual(out["current_amount"], "3.00")
+        self.assertEqual(out["change_percent"], "-16.7%")
+        req = self.services["CampaignService"].mutate_campaigns.call_args.kwargs["request"]
+        op = req.operations[0]
+        self.assertEqual(op.update.target_spend.cpc_bid_ceiling_micros, 2_500_000)
+        self.assertEqual(list(op.update_mask.paths), ["target_spend.cpc_bid_ceiling_micros"])
+
+    def test_target_cpa_without_target_today_warns(self):
+        self.queries(_camp_bid(strategy="MAXIMIZE_CONVERSIONS"))
+        out = json.loads(bids.propose_campaign_bid_target(
+            customer_id=CID, campaign_id=9, target="TARGET_CPA", new_amount=40))
+        self.assertEqual(out["current_amount"], "(sem valor)")
+        self.assertIn("muda como o Google dá lances", out["summary"])
+        op = self.services["CampaignService"].mutate_campaigns.call_args.kwargs["request"].operations[0]
+        self.assertEqual(list(op.update_mask.paths), ["maximize_conversions.target_cpa_micros"])
+
+    def test_refuses_mismatch_and_portfolio(self):
+        self.queries(_camp_bid(strategy="TARGET_SPEND"))
+        with self.assertRaisesRegex(ToolError, "use target MAX_CPC_LIMIT"):
+            bids.propose_campaign_bid_target(customer_id=CID, campaign_id=9, target="TARGET_CPA", new_amount=40)
+        self.queries(_camp_bid(portfolio="customers/1/biddingStrategies/3"))
+        with self.assertRaisesRegex(ToolError, "portfolio"):
+            bids.propose_campaign_bid_target(customer_id=CID, campaign_id=9, target="MAX_CPC_LIMIT", new_amount=2)
+        self.services["CampaignService"].mutate_campaigns.assert_not_called()
+
+    def test_apply_only_with_confirm_and_logs(self):
+        self.queries(_camp_bid(ceiling=3_000_000), _camp_bid(ceiling=3_000_000))
+        args = dict(customer_id=CID, campaign_id=9, target="MAX_CPC_LIMIT", new_amount=2.5)
+        checksum = json.loads(bids.propose_campaign_bid_target(**args))["checksum"]
+        with self.assertRaisesRegex(ToolError, "confirm_apply=True"):
+            bids.propose_campaign_bid_target(**args, validate_only=False, checksum=checksum)
+        svc = self.services["CampaignService"]
+        svc.mutate_campaigns.return_value = _resp(f"customers/{CID}/campaigns/9")
+        bids.propose_campaign_bid_target(**args, validate_only=False, checksum=checksum, confirm_apply=True)
+        entry = self.log()[0]
+        self.assertEqual(entry["antes"], {"valor": "3.00", "moeda": "BRL"})
+        self.assertEqual(entry["depois"], {"valor": "2.50", "moeda": "BRL"})

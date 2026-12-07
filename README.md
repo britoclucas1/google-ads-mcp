@@ -23,6 +23,18 @@ depois `validate_only=False` com o `checksum`):
 - `recommendations_dismiss_recommendations`: dispensa recomendações (nome do recurso ou ID). A API
   não simula dispensa: a simulação só **lê** tipo, campanha e se já está dispensada. `allowed_types`
   opcional recusa a chamada inteira se houver recomendação de outro tipo.
+- `assets_set_asset_links`: liga extensões (sitelink, frase de destaque, snippet, ligação, preço,
+  promoção; imagem e nome da empresa com `field_type`) à conta, à campanha ou ao grupo, reativa
+  ligação pausada, ou pausa ligações. O `assets_create_asset` oficial só cria a extensão; sem a
+  ligação ela não aparece em anúncio. Nunca remove a ligação.
+- `campaigns_set_status`: pausa e reativa campanha, grupo ou anúncio (`{ad_group_id}~{ad_id}`).
+- `bids_propose_cpc_bids`: só **propõe** o CPC máximo de grupos ou palavras-chave (palavra sem
+  lance próprio mostra o herdado do grupo); só em campanha de CPC manual, porque as estratégias
+  automáticas ignoram esse lance.
+- `bids_propose_campaign_bid_target`: só **propõe** o CPA desejado (Maximizar conversões ou CPA
+  desejado) ou o limite de CPC máximo (Maximizar cliques) da campanha; recusa estratégia de
+  portfólio. Os dois de lance aplicam só com `validate_only=False`, o `checksum` **e**
+  `confirm_apply=True`, como o orçamento.
 - `changes_list_recent_changes`: lê o registro de alterações.
 
 Nenhuma ferramenta do fork apaga ou remove nada. Limite de 200 itens por chamada.
