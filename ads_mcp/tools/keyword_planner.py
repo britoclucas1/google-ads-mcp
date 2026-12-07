@@ -106,8 +106,9 @@ def _metrics(m: Any, currency: str) -> dict[str, Any]:
     return {
         "buscas_mensais": int(m.avg_monthly_searches or 0),
         "concorrencia": du.enum_name(m.competition),
-        "lance_topo_min": du.micros_to_amount(int(m.low_top_of_page_bid_micros or 0)),
-        "lance_topo_max": du.micros_to_amount(int(m.high_top_of_page_bid_micros or 0)),
+        # No bid data comes as 0: show it as missing, not as R$ 0,00.
+        "lance_topo_min": du.micros_to_amount(int(m.low_top_of_page_bid_micros)) if m.low_top_of_page_bid_micros else None,
+        "lance_topo_max": du.micros_to_amount(int(m.high_top_of_page_bid_micros)) if m.high_top_of_page_bid_micros else None,
         "moeda": currency,
     }
 
@@ -380,7 +381,13 @@ def forecast_campaign(
         "cpc_medio": du.micros_to_amount(int(m.average_cpc_micros or 0)),
         "conversoes": round(conv, 1),
         "cpa_medio": du.micros_to_amount(int(m.average_cpa_micros or 0)) if conv else None,
-        "aviso": "Previsão do Google; não cria nada. Conversões só fazem sentido se a conta já mede conversões.",
+        "aviso": (
+            "O Google não tem volume suficiente para prever essas palavras nessa região "
+            "(tudo veio zero). Tente correspondência ampla (BROAD), mais palavras, palavras "
+            "mais buscadas ou uma região maior."
+            if clicks == 0 and cost == 0 else
+            "Previsão do Google; não cria nada. Conversões só fazem sentido se a conta já mede conversões."
+        ),
     }
 
 
@@ -447,5 +454,16 @@ def suggest_ad_groups(
             by_group.setdefault(names[gid], []).append(text)
         else:
             without.append(s.keyword_text)
+    # Google may leave keywords out of the answer (e.g. too little data): every
+    # keyword sent must come back somewhere.
+    answered = {t.lower() for v in by_group.values() for t in v} | {t.lower() for t in without}
+    answered |= {s.keyword_text.lower() for s in response.ad_group_keyword_suggestions}
+    without += [t for t in texts if t.lower() not in answered]
     unusable = [names.get(u.ad_group.rsplit("/", 1)[-1], u.ad_group) for u in response.unusable_ad_groups]
-    return {"sugestoes": by_group, "sem_grupo": without, "grupos_sem_uso": unusable}
+    out = {"sugestoes": by_group, "sem_grupo": without, "grupos_sem_uso": unusable}
+    if not by_group:
+        out["aviso"] = (
+            "O Google não sugeriu grupo para nenhuma palavra (costuma acontecer com pouco "
+            "histórico na conta). Escolha o grupo pelo tema."
+        )
+    return out

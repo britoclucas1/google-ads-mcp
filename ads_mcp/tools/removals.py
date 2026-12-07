@@ -31,6 +31,7 @@ from ads_mcp import change_log
 from ads_mcp import dokter_utils as du
 from ads_mcp import propose_and_confirm as pac
 from ads_mcp.tools.asset_links import _asset_label
+from ads_mcp.tools.targeting import EU_DECLARATION_PT, eu_undeclared, explain_eu
 from ads_mcp.tools.shared_sets import NEGATIVE_KEYWORDS, _find_set_by_id, _find_sets_by_name, _set_label
 import ads_mcp.utils as utils
 
@@ -253,7 +254,8 @@ def remove_campaign_criteria(
     ga_service = utils.get_googleads_service_from_client(ga_client, "GoogleAdsService")
     rows = du.run_query(
         ga_service, cid,
-        "SELECT campaign.name, campaign_criterion.criterion_id, campaign_criterion.type, "
+        "SELECT campaign.name, campaign.contains_eu_political_advertising, "
+        "campaign_criterion.criterion_id, campaign_criterion.type, "
         "campaign_criterion.negative, campaign_criterion.bid_modifier, "
         "campaign_criterion.keyword.text, campaign_criterion.keyword.match_type, "
         "campaign_criterion.location.geo_target_constant, campaign_criterion.proximity.radius, "
@@ -327,40 +329,68 @@ def remove_campaign_criteria(
     if any(i in ids for i in sched) and all(i in ids for i in sched):
         warnings.append("A campanha fica sem programação: passa a rodar o tempo todo.")
 
-    service = utils.get_googleads_service_from_client(ga_client, "CampaignCriterionService")
-    request = ga_client.get_type("MutateCampaignCriteriaRequest")
-    request.customer_id = cid
+    touches_geo = any(du.enum_name(found[i].type_) in ("LOCATION", "PROXIMITY") for i in ids)
+    declare = touches_geo and eu_undeclared(rows[0].campaign)
+    ops = []
     for i in ids:
-        op = ga_client.get_type("CampaignCriterionOperation")
-        op.remove = f"customers/{cid}/campaignCriteria/{camp}~{i}"
-        request.operations.append(op)
+        op = ga_client.get_type("MutateOperation")
+        op.campaign_criterion_operation.remove = f"customers/{cid}/campaignCriteria/{camp}~{i}"
+        ops.append(op)
+    if declare:
+        op = ga_client.get_type("MutateOperation")
+        op.campaign_operation.update.resource_name = f"customers/{cid}/campaigns/{camp}"
+        op.campaign_operation.update.contains_eu_political_advertising = (
+            ga_client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
+        )
+        op.campaign_operation.update_mask.paths.append("contains_eu_political_advertising")
+        ops.append(op)
+    request = ga_client.get_type("MutateGoogleAdsRequest")
+    request.customer_id = cid
+    request.mutate_operations.extend(ops)
 
     change_items = [pac.ChangeItem("REMOVE", "Critério da campanha", label, describe(i)["tipo"], "(removido)", text(i))
                     for i in ids]
+    if declare:
+        change_items.append(pac.ChangeItem(
+            "UPDATE", "Campanha", label, "Anúncio político da UE", "não contém", "(não declarado)"))
 
     def _validate() -> None:
         request.validate_only = True
-        service.mutate_campaign_criteria(request=request)
+        ga_service.mutate(request=request)
 
     def _commit() -> str:
         request.validate_only = False
-        response = service.mutate_campaign_criteria(request=request)
-        for i, res in zip(ids, response.results):
+        response = ga_service.mutate(request=request)
+        results = list(response.mutate_operation_responses)
+        for i, res in zip(ids, results):
             change_log.record_change(
                 tool="remove_campaign_criteria", customer_id=cid, item=f"{label} — {text(i)}",
-                before=describe(i), after="(removido)", result=res.resource_name,
+                before=describe(i), after="(removido)",
+                result=res.campaign_criterion_result.resource_name,
+            )
+        if declare:
+            change_log.record_change(
+                tool="remove_campaign_criteria", customer_id=cid, item=f"{label} — declaração UE",
+                before={"anuncio_politico_ue": "não declarado"}, after={"anuncio_politico_ue": "não contém"},
+                result=results[-1].campaign_result.resource_name,
             )
         return f"{label}: {len(ids)} critério(s) removido(s): " + "; ".join(text(i) for i in ids)
 
-    result = pac.propose_and_confirm(
-        customer_id=cid, validate_only=validate_only, checksum=checksum,
-        operation_payload={"tool": "remove_campaign_criteria", "campaign_id": camp,
-                           "items": {i: describe(i) for i in ids},
-                           "remaining": sorted(i for i in found if i not in ids)},
-        change_items=change_items, validate_fn=_validate, commit_fn=_commit,
-        error_prefix="Failed to remove campaign criteria",
-    )
+    try:
+        result = pac.propose_and_confirm(
+            customer_id=cid, validate_only=validate_only, checksum=checksum,
+            operation_payload={"tool": "remove_campaign_criteria", "campaign_id": camp,
+                               "items": {i: describe(i) for i in ids},
+                               "remaining": sorted(i for i in found if i not in ids),
+                               "declare_eu": declare},
+            change_items=change_items, validate_fn=_validate, commit_fn=_commit,
+            error_prefix="Failed to remove campaign criteria",
+        )
+    except ToolError as exc:
+        raise explain_eu(exc) from exc
     summary = f"Vai REMOVER de {label}: " + "; ".join(text(i) for i in ids) + "."
+    if declare:
+        summary += f" Junto: {EU_DECLARATION_PT[0].lower() + EU_DECLARATION_PT[1:]}."
     return _finish(result, validate_only, summary, warnings)
 
 
@@ -600,7 +630,7 @@ def remove_asset_links(
     not_linked = [f"{alabel[a]} — {t if lvl != 'CUSTOMER' else 'conta'}"
                   for t in (targets or [""]) for a in assets_ if (t, a) not in linked_pairs]
     if not links:
-        raise ToolError("Nothing to remove: none of these assets is linked there.")
+        raise ToolError("Nada a remover: nenhuma dessas extensões está ligada ali.")
 
     svc_name, req_type, op_type, method, path = {
         "CUSTOMER": ("CustomerAssetService", "MutateCustomerAssetsRequest", "CustomerAssetOperation",

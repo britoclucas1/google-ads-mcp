@@ -276,7 +276,7 @@ def set_asset_links(
                 plan.append((t, a, fields[a], before))
     if not plan:
         state = "ligadas" if status_v == "ENABLED" else "pausadas ou sem ligação"
-        raise ToolError(f"Nothing to change: every link is already {state}.")
+        raise ToolError(f"Nada a mudar: todas as ligações já estão {state}.")
 
     svc_name, req_type, op_type, mutate_name = {
         "CUSTOMER": ("CustomerAssetService", "MutateCustomerAssetsRequest",

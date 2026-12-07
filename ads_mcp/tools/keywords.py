@@ -191,8 +191,8 @@ def add_negative_keywords(
     skipped = [t for t in texts if (t.lower(), match_v) in existing]
     if not to_add:
         raise ToolError(
-            "Nothing to add: every keyword already exists as a "
-            f"{match_v} negative in {target_label}."
+            "Nada a acrescentar: todas as palavras já existem como "
+            f"negativa {match_v} em {target_label}."
         )
 
     match_enum = getattr(ga_client.enums.KeywordMatchTypeEnum, match_v)
@@ -388,7 +388,7 @@ def set_keyword_status(
             to_change.append((key, name, row))
     if not to_change:
         raise ToolError(
-            f"Nothing to change: every keyword is already {status_v}."
+            f"Nada a mudar: todas as palavras já estão {status_v}."
         )
 
     status_enum = getattr(ga_client.enums.AdGroupCriterionStatusEnum, status_v)
@@ -626,7 +626,7 @@ def add_keywords(
     ]
     if not to_add:
         raise ToolError(
-            f"Nothing to add: every keyword already exists as {match_v} in {target_label}."
+            f"Nada a acrescentar: todas as palavras já existem como {match_v} em {target_label}."
         )
 
     warnings = [

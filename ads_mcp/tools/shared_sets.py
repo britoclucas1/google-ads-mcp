@@ -162,7 +162,7 @@ def upsert_negative_keyword_list(
     skipped = [t for t in texts if (t.lower(), match_v) in existing]
     if not to_add:
         raise ToolError(
-            f"Nothing to add: every term already exists as {match_v} in {set_label}."
+            f"Nada a acrescentar: todos os termos já existem como {match_v} em {set_label}."
         )
 
     set_rn = (
@@ -397,7 +397,7 @@ def attach_to_campaigns(
     already = [camp_label(c) for c in camps if c in linked]
     if not to_link:
         raise ToolError(
-            f"Nothing to apply: every campaign already has {set_label}."
+            f"Nada a aplicar: todas as campanhas já têm {set_label}."
         )
 
     service = utils.get_googleads_service_from_client(

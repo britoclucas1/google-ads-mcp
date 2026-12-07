@@ -205,7 +205,7 @@ def dismiss_recommendations(
     already = [label(n) for n in names if found[n].dismissed]
     if not to_dismiss:
         raise ToolError(
-            "Nothing to dismiss: every recommendation is already dismissed."
+            "Nada a dispensar: todas as recomendações já estão dispensadas."
         )
 
     operation_payload = {
@@ -364,8 +364,8 @@ def apply_recommendations(
     fields = (
         "SELECT recommendation.resource_name, recommendation.type, "
         "recommendation.campaign, recommendation.dismissed, "
-        "recommendation.keyword_recommendation.keyword.text, "
-        "recommendation.keyword_recommendation.keyword.match_type FROM recommendation "
+        # GAQL accepts the whole keyword_recommendation, not its subfields (v26).
+        "recommendation.keyword_recommendation FROM recommendation "
         "WHERE recommendation.resource_name IN ("
     )
     found = {
@@ -436,7 +436,7 @@ def apply_recommendations(
     to_apply = [n for n in names if not found[n].dismissed]
     dismissed = [label(n) for n in names if found[n].dismissed]
     if not to_apply:
-        raise ToolError("Nothing to apply: every recommendation is dismissed.")
+        raise ToolError("Nada a aplicar: todas as recomendações estão dispensadas.")
 
     operation_payload = {
         "tool": "apply_recommendations",

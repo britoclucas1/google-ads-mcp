@@ -59,14 +59,37 @@ class RadiusTarget(BaseModel):
 def _campaign(ga_service: Any, cid: str, camp: str, extra: str = "") -> Any:
     rows = du.run_query(
         ga_service, cid,
-        "SELECT campaign.id, campaign.name, campaign.status, campaign.bidding_strategy_type"
-        f"{extra} FROM campaign WHERE campaign.id = {camp}",
+        "SELECT campaign.id, campaign.name, campaign.status, campaign.bidding_strategy_type, "
+        f"campaign.contains_eu_political_advertising{extra} FROM campaign WHERE campaign.id = {camp}",
     )
     if not rows:
         raise ToolError(f"Error: campaign {camp} not found in account {cid}.")
     if du.enum_name(rows[0].campaign.status) == "REMOVED":
         raise ToolError(f'Error: campaign "{rows[0].campaign.name}" ({camp}) was removed.')
     return rows[0]
+
+
+EU_DECLARATION_PT = (
+    "Declaração exigida pelo Google para mexer em local: a campanha NÃO contém anúncio "
+    "político da União Europeia"
+)
+
+
+def eu_undeclared(campaign: Any) -> bool:
+    """Whether the campaign never declared EU political ads (Google refuses location changes)."""
+    value = getattr(campaign, "contains_eu_political_advertising", None)
+    return value is not None and du.enum_name(value) in ("UNSPECIFIED", "UNKNOWN")
+
+
+def explain_eu(exc: ToolError) -> ToolError:
+    """Portuguese explanation for Google's 'confirm EU political ads' refusal."""
+    if "European Union political" in str(exc):
+        return ToolError(
+            "O Google recusou: a campanha ainda não declarou se tem anúncio político da União "
+            "Europeia, e sem isso não deixa mexer em local. Nada foi alterado. "
+            f"Detalhe da API: {exc}"
+        )
+    return exc
 
 
 def _pct_to_modifier(pct: float | None, field: str) -> float | None:
@@ -101,8 +124,10 @@ def _smart_warning(row: Any, mods: list[float | None]) -> list[str]:
     strategy = du.enum_name(row.campaign.bidding_strategy_type)
     if strategy in _MANUAL or all(m in (None, 0) for m in mods):
         return []
+    from ads_mcp.tools.bids import _STRATEGY_PT
+
     return [
-        f"A campanha usa {strategy}: o Google ignora ajustes de lance nessa estratégia, "
+        f"A campanha usa {_STRATEGY_PT.get(strategy, strategy)}: o Google ignora ajustes de lance nessa estratégia, "
         "exceto -100% (não exibir)."
     ]
 
@@ -229,7 +254,7 @@ def add_ad_schedule(
                 )
         plan.append((slot, None, None))
     if not plan:
-        raise ToolError("Nothing to change: every period already exists with that adjustment.")
+        raise ToolError("Nada a mudar: todos os períodos já existem com esse ajuste.")
 
     service = utils.get_googleads_service_from_client(ga_client, "CampaignCriterionService")
     request = ga_client.get_type("MutateCampaignCriteriaRequest")
@@ -422,7 +447,7 @@ def add_locations(
             skipped.append(f"opção de local já é {current_presence}")
             new_presence = None
     if not plan and new_presence is None:
-        raise ToolError("Nothing to change: every place and option is already as requested.")
+        raise ToolError("Nada a mudar: todos os locais e a opção de local já estão como pedido.")
 
     request = ga_client.get_type("MutateGoogleAdsRequest")
     request.customer_id = cid
@@ -444,15 +469,22 @@ def add_locations(
             crit.location.geo_target_constant = data
             crit.negative = kind == "exclude"
         request.mutate_operations.append(op)
-    if new_presence:
+    declare = eu_undeclared(row.campaign) and bool(plan or new_presence)
+    if new_presence or declare:
         op = ga_client.get_type("MutateOperation")
         op.campaign_operation.update.resource_name = f"customers/{cid}/campaigns/{camp}"
-        op.campaign_operation.update.geo_target_type_setting.positive_geo_target_type = getattr(
-            ga_client.enums.PositiveGeoTargetTypeEnum, new_presence
-        )
-        op.campaign_operation.update_mask.paths.append(
-            "geo_target_type_setting.positive_geo_target_type"
-        )
+        if new_presence:
+            op.campaign_operation.update.geo_target_type_setting.positive_geo_target_type = getattr(
+                ga_client.enums.PositiveGeoTargetTypeEnum, new_presence
+            )
+            op.campaign_operation.update_mask.paths.append(
+                "geo_target_type_setting.positive_geo_target_type"
+            )
+        if declare:
+            op.campaign_operation.update.contains_eu_political_advertising = (
+                ga_client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
+            )
+            op.campaign_operation.update_mask.paths.append("contains_eu_political_advertising")
         request.mutate_operations.append(op)
 
     kind_pt = {"target": "Local", "exclude": "Local excluído", "radius": "Raio"}
@@ -462,6 +494,7 @@ def add_locations(
         "plan": [[k, d if isinstance(d, str) else d.model_dump(), l] for k, d, l in plan],
         "presence": [current_presence, new_presence],
         "had_positive": has_positive,
+        "declare_eu": declare,
     }
     change_items = [
         pac.ChangeItem("CREATE", "Segmentação geográfica", label, kind_pt[k], l, "(não existe)")
@@ -470,6 +503,10 @@ def add_locations(
     if new_presence:
         change_items.append(pac.ChangeItem(
             "UPDATE", "Opção de local", label, "Quem vê o anúncio", new_presence, current_presence
+        ))
+    if declare:
+        change_items.append(pac.ChangeItem(
+            "UPDATE", "Campanha", label, "Anúncio político da UE", "não contém", "(não declarado)"
         ))
 
     def _validate() -> None:
@@ -493,21 +530,32 @@ def add_locations(
                 before={"opcao": current_presence}, after={"opcao": new_presence},
                 result=results[-1].campaign_result.resource_name,
             )
+        if declare:
+            change_log.record_change(
+                tool="add_locations", customer_id=cid, item=f"{label} — declaração UE",
+                before={"anuncio_politico_ue": "não declarado"}, after={"anuncio_politico_ue": "não contém"},
+                result=results[-1].campaign_result.resource_name,
+            )
         return f"Locais de {label} atualizados: " + "; ".join(
             [f"{kind_pt[k]}: {l}" for k, _, l in plan] + ([f"opção {new_presence}"] if new_presence else [])
         )
 
-    result = pac.propose_and_confirm(
-        customer_id=cid, validate_only=validate_only, checksum=checksum,
-        operation_payload=operation_payload, change_items=change_items,
-        validate_fn=_validate, commit_fn=_commit,
-        error_prefix="Failed to change locations",
-    )
+    try:
+        result = pac.propose_and_confirm(
+            customer_id=cid, validate_only=validate_only, checksum=checksum,
+            operation_payload=operation_payload, change_items=change_items,
+            validate_fn=_validate, commit_fn=_commit,
+            error_prefix="Failed to change locations",
+        )
+    except ToolError as exc:
+        raise explain_eu(exc) from exc
     if not validate_only:
         return result
     parts = [f"{kind_pt[k]}: {l}" for k, _, l in plan]
     if new_presence:
         parts.append(f"opção de local {current_presence} → {new_presence}")
+    if declare:
+        parts.append(EU_DECLARATION_PT[0].lower() + EU_DECLARATION_PT[1:])
     summary = f"Vai alterar a segmentação de {label}: " + "; ".join(parts) + "."
     warnings = []
     if not has_positive and any(k != "exclude" for k, _, _ in plan):
@@ -594,7 +642,7 @@ def set_device_bid_adjustments(
         else:
             plan.append((dev, crit_id, before, mod))
     if not plan:
-        raise ToolError("Nothing to change: every device already has that adjustment.")
+        raise ToolError("Nada a mudar: todos os aparelhos já têm esse ajuste.")
 
     service = utils.get_googleads_service_from_client(ga_client, "CampaignCriterionService")
     request = ga_client.get_type("MutateCampaignCriteriaRequest")

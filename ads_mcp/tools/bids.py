@@ -216,7 +216,7 @@ def propose_cpc_bids(
     unchanged = [items[k]["label"] for k in keys if items[k]["own"] == new_micros]
     if not to_change:
         raise ToolError(
-            f"Nothing to change: every item already has {currency} "
+            f"Nada a mudar: todos os itens já estão em {currency} "
             f"{du.micros_to_amount(new_micros)}."
         )
     after = du.micros_to_amount(new_micros)
@@ -394,7 +394,7 @@ def propose_campaign_bid_target(
         )
     if current == new_micros:
         raise ToolError(
-            f"Nothing to change: {what} of {label} is already {currency} "
+            f"Nada a mudar: {what} de {label} já é {currency} "
             f"{du.micros_to_amount(new_micros)}."
         )
     before = du.micros_to_amount(current) if current else "(sem valor)"

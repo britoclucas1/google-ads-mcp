@@ -156,8 +156,8 @@ def create_responsive_search_ad(
         )
         if have == want:
             raise ToolError(
-                f"Nothing to create: the same ad already exists in {target} "
-                f"(ad {agid}~{ad.id}, {du.enum_name(r.ad_group_ad.status)})."
+                f"Nada a criar: o mesmo anúncio já existe em {target} "
+                f"(anúncio {agid}~{ad.id}, {du.enum_name(r.ad_group_ad.status)})."
             )
         if du.enum_name(r.ad_group_ad.status) == "ENABLED":
             enabled += 1

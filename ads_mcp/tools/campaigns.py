@@ -169,7 +169,7 @@ def set_status(
         current[k] = before
         (unchanged if before == status_v else to_change).append(k)
     if not to_change:
-        raise ToolError(f"Nothing to change: every item is already {status_v}.")
+        raise ToolError(f"Nada a mudar: todos os itens já estão {status_v}.")
 
     label = {k: rows_by_key[k][1] for k in keys}
     svc_name, req_type, op_type, mutate_name, path, enum_name = {

@@ -128,7 +128,7 @@ def propose_campaign_daily_budget(
     current_micros = int(budget.amount_micros)
     if current_micros == new_micros:
         raise ToolError(
-            f"Nothing to change: the daily budget of {label} is already "
+            f"Nada a mudar: o orçamento diário de {label} já é "
             f"{currency} {du.micros_to_amount(new_micros)}."
         )
 

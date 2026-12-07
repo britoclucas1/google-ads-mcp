@@ -208,7 +208,7 @@ class NegativeKeywordsTest(_Base):
 
     def test_all_existing_is_an_error(self):
         self.queries(*self._campaign_rows([("gratuito", "BROAD")]))
-        with self.assertRaisesRegex(ToolError, "Nothing to add"):
+        with self.assertRaisesRegex(ToolError, "Nada a acrescentar"):
             keywords.add_negative_keywords(
                 customer_id=CID,
                 level="CAMPAIGN",
@@ -492,7 +492,7 @@ class BudgetTest(_Base):
 
     def test_same_amount_is_an_error(self):
         self.queries(self._row(50_000_000))
-        with self.assertRaisesRegex(ToolError, "Nothing to change"):
+        with self.assertRaisesRegex(ToolError, "Nada a mudar"):
             budgets.propose_campaign_daily_budget(
                 customer_id=CID, campaign_id="111", new_daily_amount=50
             )
@@ -1288,7 +1288,7 @@ class ResponsiveSearchAdTest(_Base):
             ads.create_responsive_search_ad(customer_id=CID, ad_group_id=7,
                 headlines=H[:2], descriptions=D, final_url="https://a.b")
         self.queries(_ag_row(), [_rsa(55, [h.upper() for h in H], D, url="https://techers.com.br/")])
-        with self.assertRaisesRegex(ToolError, "already exists"):
+        with self.assertRaisesRegex(ToolError, "já existe"):
             ads.create_responsive_search_ad(customer_id=CID, ad_group_id=7,
                 headlines=H, descriptions=D, final_url="https://techers.com.br")
 
@@ -1425,7 +1425,7 @@ class DeviceAdjustmentsTest(_Base):
         crit.criterion_id = 30001
         crit.bid_modifier = 1.2  # volta da API como 1.2000000477
         self.queries(_camp_t(strategy="MANUAL_CPC"), [NS(campaign_criterion=crit)])
-        with self.assertRaisesRegex(ToolError, "Nothing to change"):
+        with self.assertRaisesRegex(ToolError, "Nada a mudar"):
             targeting.set_device_bid_adjustments(customer_id=CID, campaign_id=9, mobile=20)
 
     def test_range_and_smart_warning(self):
@@ -1693,3 +1693,97 @@ class RemoveAssetLinksTest(_Base):
         self.assertEqual([o.remove for o in req.operations], [f"customers/{CID}/campaignAssets/9~71~SITELINK"])
         self.assertEqual(len(out["not_linked"]), 1)
         self.assertIn("continuam na conta", out["summary"])
+
+
+# --- Correções do teste real de 07/12/2026 (planilha "Teste conector Google Ads — TECHERS") ---
+
+
+class RealTestFixesTest(_Base):
+
+    def _gaql(self):
+        return [c.kwargs["query"] for c in self.services["GoogleAdsService"].search_stream.call_args_list]
+
+    def test_4a_recommendation_query_selects_whole_keyword_recommendation(self):
+        # A API v26 recusou "recommendation.keyword_recommendation.keyword.text" (Unrecognized fields).
+        self.queries([_rec_kw("a", "SITELINK_ASSET")], [_camp_name()])
+        recommendations.apply_recommendations(customer_id=CID, recommendations=["a"], allowed_types=["SITELINK_ASSET"])
+        q = self._gaql()[0]
+        self.assertIn("recommendation.keyword_recommendation FROM", q)
+        self.assertNotIn("keyword_recommendation.keyword", q)
+
+    def test_3b_location_removal_declares_eu_political_ads(self):
+        # O Google recusou remover local de campanha sem a declaração de anúncio político da UE.
+        loc = _ccr(10, "LOCATION", geo="geoTargetConstants/1001590")
+        loc.campaign.contains_eu_political_advertising = _enum("UNSPECIFIED")
+        other = _ccr(11, "PROXIMITY")
+        self.queries([loc, other], [NS(geo_target_constant=NS(id=1001590, canonical_name="Uberlandia"))])
+        out = json.loads(removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[10]))
+        ops = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"].mutate_operations
+        self.assertEqual(ops[0].campaign_criterion_operation.remove, f"customers/{CID}/campaignCriteria/9~10")
+        upd = ops[1].campaign_operation
+        self.assertEqual(upd.update.contains_eu_political_advertising,
+                         self.real.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING)
+        self.assertEqual(list(upd.update_mask.paths), ["contains_eu_political_advertising"])
+        self.assertIn("NÃO contém anúncio político", out["summary"])
+
+    def test_3b_negative_removal_does_not_declare(self):
+        neg = _ccr(12, "KEYWORD", negative=True)
+        neg.campaign.contains_eu_political_advertising = _enum("UNSPECIFIED")
+        self.queries([neg])
+        removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[12])
+        ops = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"].mutate_operations
+        self.assertEqual(len(ops), 1)
+
+    def test_3b_add_location_declares_eu_political_ads(self):
+        row = _camp_t(presence="PRESENCE")
+        row[0].campaign.contains_eu_political_advertising = _enum("UNSPECIFIED")
+        self.queries(row, [])
+        with patch("ads_mcp.tools.targeting.resolve_locations", return_value=[("geoTargetConstants/200", "Araguari")]):
+            targeting.add_locations(customer_id=CID, campaign_id=9, locations=["Araguari"])
+        ops = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"].mutate_operations
+        self.assertEqual(list(ops[-1].campaign_operation.update_mask.paths), ["contains_eu_political_advertising"])
+
+    def test_3b_api_refusal_explained_in_portuguese(self):
+        self.queries([_ccr(12, "KEYWORD", negative=True)])
+        self.services["GoogleAdsService"].mutate.side_effect = ToolError(
+            "Google Ads API Error: This operation is only allowed after you confirm if this "
+            "campaign has European Union political ads.")
+        with patch("ads_mcp.propose_and_confirm.propose_and_confirm",
+                   side_effect=ToolError("Failed: ... European Union political ads.")):
+            with self.assertRaisesRegex(ToolError, "não declarou se tem anúncio político"):
+                removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[12])
+
+    def test_1d_every_keyword_comes_back(self):
+        # O Google respondeu vazio e as duas palavras sumiram da resposta.
+        self.queries([NS(ad_group=NS(id=7, name="Robótica"), campaign=NS(name="NOV26"))])
+        self.services["KeywordPlanIdeaService"].generate_ad_group_themes.return_value = NS(
+            ad_group_keyword_suggestions=[], unusable_ad_groups=[])
+        out = keyword_planner.suggest_ad_groups(customer_id=CID, keywords=["aula de robótica", "curso de desenho"],
+                                                ad_group_ids=[7])
+        self.assertEqual(out["sem_grupo"], ["aula de robótica", "curso de desenho"])
+        self.assertIn("não sugeriu grupo", out["aviso"])
+
+    def test_1c_zero_forecast_is_explained(self):
+        self.queries([NS(customer=NS(currency_code="BRL"))])
+        self.services["KeywordPlanIdeaService"].generate_keyword_forecast_metrics.return_value = NS(
+            campaign_forecast_metrics=NS(clicks=0.0, cost_micros=0, average_cpc_micros=0,
+                                         conversions=0.0, average_cpa_micros=0))
+        out = keyword_planner.forecast_campaign(customer_id=CID, keywords=["robótica"], daily_budget=30)
+        self.assertIn("não tem volume suficiente", out["aviso"])
+
+    def test_1a_missing_bid_is_none(self):
+        self.queries([NS(customer=NS(currency_code="BRL"))])
+        self.services["KeywordPlanIdeaService"].generate_keyword_ideas.return_value = [_idea("x", 10, 0, 0)]
+        out = keyword_planner.generate_keyword_ideas(customer_id=CID, keywords=["x"])
+        self.assertIsNone(out["ideias"][0]["lance_topo_max"])
+
+    def test_4d_nothing_to_change_in_portuguese(self):
+        self.queries(_camp_t(presence="PRESENCE"), [_loc("geoTargetConstants/100")])
+        with patch("ads_mcp.tools.targeting.resolve_locations", return_value=[("geoTargetConstants/100", "Uberlândia")]):
+            with self.assertRaisesRegex(ToolError, "Nada a mudar"):
+                targeting.add_locations(customer_id=CID, campaign_id=9, locations=["Uberlândia"], presence_only=True)
+
+    def test_4e_strategy_named_in_portuguese(self):
+        self.queries(_camp_t(), [])
+        out = json.loads(targeting.set_device_bid_adjustments(customer_id=CID, campaign_id=9, mobile=20))
+        self.assertIn("usa Maximizar cliques", out["summary"])
