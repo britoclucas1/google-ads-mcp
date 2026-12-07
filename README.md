@@ -35,7 +35,28 @@ depois `validate_only=False` com o `checksum`):
   desejado) ou o limite de CPC máximo (Maximizar cliques) da campanha; recusa estratégia de
   portfólio. Os dois de lance aplicam só com `validate_only=False`, o `checksum` **e**
   `confirm_apply=True`, como o orçamento.
+- `recommendations_apply_recommendations`: aplica recomendações que acrescentam palavra-chave,
+  extensão ou anúncio (`allowed_types` obrigatório); recusa orçamento, estratégia de lances,
+  opt-ins e correspondência ampla. A API não simula: a simulação só lê.
+- `ads_create_responsive_search_ad`: anúncio responsivo novo (3–15 títulos de até 30, 2–4
+  descrições de até 90, URL, caminhos); recusa anúncio idêntico e avisa quando o grupo já tem 3
+  ativos. Para mudar um anúncio: criar o novo e pausar o antigo com `campaigns_set_status`.
+- `targeting_add_ad_schedule`: períodos de programação (dia, `WEEKDAYS`, `WEEKEND`, `EVERYDAY`) e
+  ajuste de lance; avisa quando é a primeira programação (a campanha passa a rodar só nos
+  períodos) e recusa sobreposição.
+- `targeting_add_locations`: locais, exclusões, raio em volta de um endereço e a opção "só
+  presença", numa requisição só; recusa local que já está do outro jeito.
+- `targeting_set_device_bid_adjustments`: ajuste por aparelho (-100 = não exibir).
+  Nas três de segmentação nada é removido e o resumo avisa quando a estratégia automática ignora
+  o ajuste.
+- `keyword_planner_generate_keyword_ideas` e `keyword_planner_get_keyword_metrics` (só leitura):
+  ideias, volume mensal, concorrência e lance do topo por cidade. Precisam do nível **Básico** da
+  API; no nível Exploração o Google recusa e a mensagem explica.
 - `changes_list_recent_changes`: lê o registro de alterações.
+
+**Quem pode usar:** `GOOGLE_ADS_MCP_ALLOWED_EMAILS` (e-mails e/ou `@dominio`, separados por
+vírgula) limita as chamadas às contas Google da equipe. Vazio = sem limite. É lida a cada chamada:
+ligar só pede reiniciar o container, não um login novo.
 
 Nenhuma ferramenta do fork apaga ou remove nada. Limite de 200 itens por chamada.
 

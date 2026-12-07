@@ -27,7 +27,8 @@ from google.ads.googleads.client import GoogleAdsClient
 from google.auth.credentials import AnonymousCredentials
 
 from ads_mcp import change_log
-from ads_mcp.tools import asset_links, bids, budgets, campaigns, changes, keywords, recommendations, shared_sets
+from ads_mcp import access
+from ads_mcp.tools import ads, asset_links, bids, budgets, campaigns, changes, keyword_planner, keywords, recommendations, shared_sets, targeting
 
 CID = "1234567890"
 
@@ -82,6 +83,8 @@ class _Base(unittest.TestCase):
                 "CampaignService",
                 "AdGroupService",
                 "AdGroupAdService",
+                "KeywordPlanIdeaService",
+                "GeoTargetConstantService",
             )
         }
         self.client.get_service.side_effect = lambda name, **kw: self.services[
@@ -1152,3 +1155,309 @@ class CampaignBidTargetTest(_Base):
         entry = self.log()[0]
         self.assertEqual(entry["antes"], {"valor": "3.00", "moeda": "BRL"})
         self.assertEqual(entry["depois"], {"valor": "2.50", "moeda": "BRL"})
+
+
+# --- Pacote 3 (07/12/2026): aplicar recomendação, planejador, anúncio, segmentação, login ---
+
+
+def _rec_kw(rid, rtype="KEYWORD", text="robótica educacional", dismissed=False):
+    return NS(recommendation=NS(
+        resource_name=f"customers/{CID}/recommendations/{rid}", type_=_enum(rtype),
+        campaign="customers/1234567890/campaigns/9", dismissed=dismissed,
+        keyword_recommendation=NS(keyword=NS(text=text, match_type=_enum("PHRASE")))))
+
+
+class ApplyRecommendationsTest(_Base):
+
+    def test_refuses_money_and_opt_in_types_before_reading(self):
+        for t in ("CAMPAIGN_BUDGET", "SEARCH_PARTNERS_OPT_IN", "TARGET_CPA_OPT_IN", "USE_BROAD_MATCH_KEYWORD"):
+            with self.assertRaisesRegex(ToolError, "does not apply"):
+                recommendations.apply_recommendations(customer_id=CID, recommendations=["a"], allowed_types=[t])
+        with self.assertRaisesRegex(ToolError, "required"):
+            recommendations.apply_recommendations(customer_id=CID, recommendations=["a"], allowed_types=[])
+        self.services["GoogleAdsService"].search_stream.assert_not_called()
+
+    def test_propose_reads_only_and_shows_keyword(self):
+        self.queries([_rec_kw("a")], [_camp_name()])
+        out = json.loads(recommendations.apply_recommendations(
+            customer_id=CID, recommendations=["a"], allowed_types=["KEYWORD"]))
+        self.assertIn('"robótica educacional" [PHRASE]', out["change_items"][0]["primary_key_readable"])
+        self.assertIn("nada foi aplicado", out["summary"])
+        self.services["RecommendationService"].apply_recommendation.assert_not_called()
+
+    def test_type_outside_allowed_refused(self):
+        self.queries([_rec_kw("a"), _rec_kw("b", "SITELINK_ASSET")])
+        with self.assertRaisesRegex(ToolError, "SITELINK_ASSET"):
+            recommendations.apply_recommendations(
+                customer_id=CID, recommendations=["a", "b"], allowed_types=["KEYWORD"])
+
+    def test_apply_logs(self):
+        self.queries([_rec_kw("a")], [_camp_name()], [_rec_kw("a")], [_camp_name()])
+        args = dict(customer_id=CID, recommendations=["a"], allowed_types=["KEYWORD"])
+        checksum = json.loads(recommendations.apply_recommendations(**args))["checksum"]
+        svc = self.services["RecommendationService"]
+        svc.apply_recommendation.return_value = _resp(f"customers/{CID}/recommendations/a")
+        recommendations.apply_recommendations(**args, validate_only=False, checksum=checksum)
+        req = svc.apply_recommendation.call_args.kwargs["request"]
+        self.assertEqual(req.operations[0].resource_name, f"customers/{CID}/recommendations/a")
+        self.assertEqual(self.log()[0]["depois"], {"situacao": "aplicada"})
+
+
+def _idea(text, searches, low=1_000_000, high=3_000_000):
+    return NS(text=text, keyword_idea_metrics=NS(
+        avg_monthly_searches=searches, competition=_enum("MEDIUM"),
+        low_top_of_page_bid_micros=low, high_top_of_page_bid_micros=high))
+
+
+class KeywordPlannerTest(_Base):
+
+    def _geo(self):
+        geo = NS(resource_name="geoTargetConstants/1001773", id=1001773,
+                 canonical_name="Uberlandia,State of Minas Gerais,Brazil",
+                 target_type=_enum("City"), status=_enum("ENABLED"))
+        self.services["GeoTargetConstantService"].suggest_geo_target_constants.return_value = NS(
+            geo_target_constant_suggestions=[NS(search_term="Uberlândia", geo_target_constant=geo)])
+
+    def test_ideas_sorted_with_city_and_currency(self):
+        self._geo()
+        self.queries([NS(customer=NS(currency_code="BRL"))])
+        self.services["KeywordPlanIdeaService"].generate_keyword_ideas.return_value = [
+            _idea("robótica infantil", 90), _idea("curso de robótica", 480)]
+        out = keyword_planner.generate_keyword_ideas(
+            customer_id=CID, keywords=["robótica"], locations=["Uberlândia"])
+        self.assertEqual([i["palavra"] for i in out["ideias"]], ["curso de robótica", "robótica infantil"])
+        self.assertEqual(out["ideias"][0]["lance_topo_max"], "3.00")
+        req = self.services["KeywordPlanIdeaService"].generate_keyword_ideas.call_args.kwargs["request"]
+        self.assertEqual(list(req.geo_target_constants), ["geoTargetConstants/1001773"])
+        self.assertEqual(req.language, "languageConstants/1014")
+        self.assertEqual(list(req.keyword_seed.keywords), ["robótica"])
+
+    def test_access_level_error_is_explained(self):
+        from google.ads.googleads.errors import GoogleAdsException
+        self.queries([NS(customer=NS(currency_code="BRL"))])
+        exc = GoogleAdsException(None, None, MagicMock(), "req")
+        self.services["KeywordPlanIdeaService"].generate_keyword_ideas.side_effect = exc
+        with patch("ads_mcp.utils.format_google_ads_error",
+                   return_value="DEVELOPER_TOKEN_NOT_APPROVED: The developer token is not approved."):
+            with self.assertRaisesRegex(ToolError, "nível Básico"):
+                keyword_planner.generate_keyword_ideas(customer_id=CID, keywords=["robótica"])
+
+    def test_needs_a_seed(self):
+        with self.assertRaisesRegex(ToolError, "keywords"):
+            keyword_planner.generate_keyword_ideas(customer_id=CID)
+
+
+def _ag_row():
+    return [NS(ad_group=NS(id=7, name="Robótica", status=_enum("ENABLED")),
+               campaign=NS(name="NOV26", status=_enum("ENABLED")))]
+
+
+def _rsa(ad_id, heads, descs, url="https://techers.com.br", status="ENABLED"):
+    return NS(ad_group_ad=NS(status=_enum(status), ad=NS(
+        id=ad_id, final_urls=[url],
+        responsive_search_ad=NS(headlines=[NS(text=h) for h in heads],
+                                descriptions=[NS(text=d) for d in descs]))))
+
+
+H = ["Aula Experimental Grátis", "Robótica Para Crianças", "Techers Uberlândia"]
+D = ["Agende a aula experimental do seu filho.", "Robótica e programação com método próprio."]
+
+
+class ResponsiveSearchAdTest(_Base):
+
+    def test_propose_builds_ad_and_validates(self):
+        self.queries(_ag_row(), [])
+        out = json.loads(ads.create_responsive_search_ad(
+            customer_id=CID, ad_group_id=7, headlines=H, descriptions=D,
+            final_url="https://techers.com.br", path1="robotica"))
+        self.assertIn("3 títulos", out["summary"])
+        self.assertIn("Menos de 8 títulos", out["summary"])
+        req = self.services["AdGroupAdService"].mutate_ad_group_ads.call_args.kwargs["request"]
+        self.assertTrue(req.validate_only)
+        aga = req.operations[0].create
+        self.assertEqual(aga.ad_group, f"customers/{CID}/adGroups/7")
+        self.assertEqual([h.text for h in aga.ad.responsive_search_ad.headlines], H)
+        self.assertEqual(aga.ad.responsive_search_ad.path1, "robotica")
+        self.assertEqual(self.log(), [])
+
+    def test_limits_and_duplicates(self):
+        with self.assertRaisesRegex(ToolError, "max 30"):
+            ads.create_responsive_search_ad(customer_id=CID, ad_group_id=7,
+                headlines=H + ["x" * 31], descriptions=D, final_url="https://a.b")
+        with self.assertRaisesRegex(ToolError, "3 to 15 headline"):
+            ads.create_responsive_search_ad(customer_id=CID, ad_group_id=7,
+                headlines=H[:2], descriptions=D, final_url="https://a.b")
+        self.queries(_ag_row(), [_rsa(55, [h.upper() for h in H], D, url="https://techers.com.br/")])
+        with self.assertRaisesRegex(ToolError, "already exists"):
+            ads.create_responsive_search_ad(customer_id=CID, ad_group_id=7,
+                headlines=H, descriptions=D, final_url="https://techers.com.br")
+
+    def test_warns_when_group_has_three_enabled_and_logs_on_apply(self):
+        others = [_rsa(i, [f"T{i}a", f"T{i}b", f"T{i}c"], D) for i in (1, 2, 3)]
+        self.queries(_ag_row(), others, _ag_row(), others)
+        args = dict(customer_id=CID, ad_group_id=7, headlines=H, descriptions=D,
+                    final_url="https://techers.com.br")
+        out = json.loads(ads.create_responsive_search_ad(**args))
+        self.assertIn("já tem 3 anúncios responsivos ativos", out["summary"])
+        svc = self.services["AdGroupAdService"]
+        svc.mutate_ad_group_ads.return_value = _resp(f"customers/{CID}/adGroupAds/7~99")
+        ads.create_responsive_search_ad(**args, validate_only=False, checksum=out["checksum"])
+        self.assertEqual(self.log()[0]["depois"]["titulos"], H)
+
+
+def _camp_t(strategy="TARGET_SPEND", presence="PRESENCE_OR_INTEREST"):
+    return [NS(campaign=NS(id=9, name="NOV26", status=_enum("ENABLED"),
+                           bidding_strategy_type=_enum(strategy),
+                           geo_target_type_setting=NS(positive_geo_target_type=_enum(presence))))]
+
+
+def _sched(cid_, day, sh, sm, eh, em, mod=None):
+    return NS(campaign_criterion=NS(criterion_id=cid_, bid_modifier=mod, ad_schedule=NS(
+        day_of_week=_enum(day), start_hour=sh, start_minute=_enum(sm), end_hour=eh, end_minute=_enum(em))))
+
+
+class AdScheduleTest(_Base):
+
+    def test_first_schedule_warns_and_expands_weekdays(self):
+        self.queries(_camp_t(), [])
+        out = json.loads(targeting.add_ad_schedule(
+            customer_id=CID, campaign_id=9, periods=[{"day": "WEEKDAYS", "start": "08:00", "end": "18:30"}]))
+        self.assertEqual(len(out["change_items"]), 5)
+        self.assertIn("só vai rodar nos períodos listados", out["summary"])
+        req = self.services["CampaignCriterionService"].mutate_campaign_criteria.call_args.kwargs["request"]
+        s = req.operations[0].create.ad_schedule
+        self.assertEqual(s.day_of_week, self.real.enums.DayOfWeekEnum.MONDAY)
+        self.assertEqual(s.end_minute, self.real.enums.MinuteOfHourEnum.THIRTY)
+
+    def test_existing_identical_skipped_overlap_refused_and_adjust_updates(self):
+        existing = [_sched(301, "MONDAY", 8, "ZERO", 18, "ZERO")]
+        self.queries(_camp_t(), existing)
+        with self.assertRaisesRegex(ToolError, "overlaps the existing"):
+            targeting.add_ad_schedule(customer_id=CID, campaign_id=9,
+                periods=[{"day": "MONDAY", "start": "12:00", "end": "20:00"}])
+        self.queries(_camp_t(strategy="MANUAL_CPC"), existing)
+        out = json.loads(targeting.add_ad_schedule(customer_id=CID, campaign_id=9,
+            periods=[{"day": "MONDAY", "start": "08:00", "end": "18:00"},
+                     {"day": "TUESDAY", "start": "08:00", "end": "18:00"}],
+            bid_adjustment_percent=20))
+        req = self.services["CampaignCriterionService"].mutate_campaign_criteria.call_args.kwargs["request"]
+        upd = req.operations[0]
+        self.assertEqual(upd.update.resource_name, f"customers/{CID}/campaignCriteria/9~301")
+        self.assertAlmostEqual(upd.update.bid_modifier, 1.2)
+        self.assertNotIn("só vai rodar", out["summary"])
+
+    def test_smart_bidding_warning_and_invalid_minutes(self):
+        self.queries(_camp_t(), [_sched(301, "MONDAY", 8, "ZERO", 18, "ZERO")])
+        out = json.loads(targeting.add_ad_schedule(customer_id=CID, campaign_id=9,
+            periods=[{"day": "SUNDAY", "start": "00:00", "end": "24:00"}], bid_adjustment_percent=30))
+        self.assertIn("ignora ajustes de lance", out["summary"])
+        with self.assertRaisesRegex(ToolError, "invalid"):
+            targeting.add_ad_schedule(customer_id=CID, campaign_id=9,
+                periods=[{"day": "MONDAY", "start": "08:10", "end": "18:00"}])
+
+
+def _loc(geo, negative=False):
+    return NS(campaign_criterion=NS(type_=_enum("LOCATION"), negative=negative,
+              location=NS(geo_target_constant=geo),
+              proximity=NS(radius=0, address=NS(street_address="", city_name=""))))
+
+
+class LocationsTest(_Base):
+
+    GEO = {"Uberlândia": 100, "Araguari": 200}
+
+    def setUp(self):
+        super().setUp()
+        p = patch("ads_mcp.tools.targeting.resolve_locations",
+                  side_effect=lambda c, cid, names: [(f"geoTargetConstants/{self.GEO[n]}", n) for n in names])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_targets_exclusions_radius_and_presence_in_one_request(self):
+        self.queries(_camp_t(), [_loc("geoTargetConstants/100")])
+        out = json.loads(targeting.add_locations(
+            customer_id=CID, campaign_id=9, locations=["Uberlândia"], exclude=["Araguari"],
+            radius=[{"address": "Av. Rondon Pacheco, 1000", "city": "Uberlândia", "state": "mg", "km": 10}],
+            presence_only=True))
+        self.assertEqual(out["already_exist"], ["Uberlândia"])
+        req = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"]
+        self.assertTrue(req.validate_only)
+        ops = req.mutate_operations
+        self.assertEqual(len(ops), 3)
+        self.assertTrue(ops[0].campaign_criterion_operation.create.negative)
+        prox = ops[1].campaign_criterion_operation.create.proximity
+        self.assertEqual((prox.address.city_name, prox.address.province_code, prox.radius), ("Uberlândia", "MG", 10))
+        self.assertEqual(ops[2].campaign_operation.update.geo_target_type_setting.positive_geo_target_type,
+                         self.real.enums.PositiveGeoTargetTypeEnum.PRESENCE)
+        self.assertEqual(self.log(), [])
+
+    def test_conflict_refused_and_first_location_warns(self):
+        self.queries(_camp_t(), [_loc("geoTargetConstants/100", negative=True)])
+        with self.assertRaisesRegex(ToolError, "already excluded"):
+            targeting.add_locations(customer_id=CID, campaign_id=9, locations=["Uberlândia"])
+        self.queries(_camp_t(presence="PRESENCE"), [])
+        out = json.loads(targeting.add_locations(customer_id=CID, campaign_id=9, locations=["Uberlândia"]))
+        self.assertIn("só aparece nos locais listados", out["summary"])
+
+
+def _dev(cid_, dev, mod=None):
+    return NS(campaign_criterion=NS(criterion_id=cid_, bid_modifier=mod, device=NS(type_=_enum(dev))))
+
+
+class DeviceAdjustmentsTest(_Base):
+
+    def test_update_existing_create_missing_skip_same(self):
+        self.queries(_camp_t(strategy="MANUAL_CPC"), [_dev(30000, "MOBILE"), _dev(30001, "DESKTOP", 0.8)])
+        out = json.loads(targeting.set_device_bid_adjustments(
+            customer_id=CID, campaign_id=9, mobile=20, desktop=-20, tablet=-100))
+        self.assertEqual(out["already_in_value"], ["computador (-20%)"])
+        req = self.services["CampaignCriterionService"].mutate_campaign_criteria.call_args.kwargs["request"]
+        upd, new = req.operations
+        self.assertEqual(upd.update.resource_name, f"customers/{CID}/campaignCriteria/9~30000")
+        self.assertAlmostEqual(upd.update.bid_modifier, 1.2)
+        self.assertEqual(new.create.device.type_, self.real.enums.DeviceEnum.TABLET)
+        self.assertEqual(new.create.bid_modifier, 0)
+        self.assertNotIn("ignora", out["summary"])
+
+    def test_float32_value_counts_as_same(self):
+        crit = self.real.get_type("CampaignCriterion")
+        crit.device.type_ = self.real.enums.DeviceEnum.MOBILE
+        crit.criterion_id = 30001
+        crit.bid_modifier = 1.2  # volta da API como 1.2000000477
+        self.queries(_camp_t(strategy="MANUAL_CPC"), [NS(campaign_criterion=crit)])
+        with self.assertRaisesRegex(ToolError, "Nothing to change"):
+            targeting.set_device_bid_adjustments(customer_id=CID, campaign_id=9, mobile=20)
+
+    def test_range_and_smart_warning(self):
+        with self.assertRaisesRegex(ToolError, "-100"):
+            targeting.set_device_bid_adjustments(customer_id=CID, campaign_id=9, mobile=-95)
+        self.queries(_camp_t(), [])
+        out = json.loads(targeting.set_device_bid_adjustments(customer_id=CID, campaign_id=9, mobile=30))
+        self.assertIn("ignora ajustes de lance", out["summary"])
+
+
+class AllowedEmailsTest(unittest.TestCase):
+
+    def test_rules(self):
+        self.assertTrue(access.is_allowed("x@y.com", []))
+        entries = ["lucas@x.com", "@dokter.com.br"]
+        self.assertTrue(access.is_allowed("Lucas@X.com", entries))
+        self.assertTrue(access.is_allowed("ana@dokter.com.br", entries))
+        self.assertFalse(access.is_allowed("ana@outro.com", entries))
+        self.assertFalse(access.is_allowed(None, entries))
+
+    def test_middleware_blocks_and_allows(self):
+        import asyncio
+        mw = access.AllowedEmailsMiddleware()
+
+        async def nxt(ctx):
+            return "ok"
+
+        with patch.dict(os.environ, {access.ALLOWED_EMAILS_ENV_VAR: "lucas@x.com"}):
+            with patch("ads_mcp.access._current_email", return_value="outro@y.com"):
+                with self.assertRaisesRegex(ToolError, "Acesso negado"):
+                    asyncio.run(mw.on_call_tool(None, nxt))
+            with patch("ads_mcp.access._current_email", return_value="lucas@x.com"):
+                self.assertEqual(asyncio.run(mw.on_call_tool(None, nxt)), "ok")
+        with patch.dict(os.environ, {access.ALLOWED_EMAILS_ENV_VAR: ""}):
+            self.assertEqual(asyncio.run(mw.on_call_tool(None, nxt)), "ok")

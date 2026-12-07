@@ -42,6 +42,9 @@ ALL_CATEGORIES = [
     "shared_sets",
     "campaigns",
     "bids",
+    "keyword_planner",
+    "ads",
+    "targeting",
 ]
 
 

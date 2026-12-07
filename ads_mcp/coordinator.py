@@ -58,6 +58,11 @@ else:
 
 mcp.add_extension(TasksExtension())
 
+# Dokter fork: only the team's Google accounts call tools (when configured).
+from ads_mcp.access import AllowedEmailsMiddleware  # noqa: E402
+
+mcp.add_middleware(AllowedEmailsMiddleware())
+
 
 def ensure_subscriptions_listen(server: FastMCP) -> bool:
     """Register the MCP 2026 subscription stream when FastMCP omits it.

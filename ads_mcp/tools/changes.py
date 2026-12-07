@@ -34,7 +34,9 @@ def list_recent_changes(
 
     Covers negatives, keyword status, new keywords, negative keyword lists (created,
     terms added, applied to campaigns), dismissed recommendations, asset links,
-    campaign/ad group/ad status, CPC bids, campaign bid targets and budgets.
+    campaign/ad group/ad status, CPC bids, campaign bid targets, budgets, applied
+    recommendations, new responsive search ads, ad schedule, locations and device
+    bid adjustments.
 
     Only changes made through this server's write tools are listed (date in UTC and
     Brasília time, account, item, before, after, user). Proposals that were never

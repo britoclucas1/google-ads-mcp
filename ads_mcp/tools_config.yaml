@@ -17,3 +17,6 @@ namespaces:
   shared_sets: true
   campaigns: true
   bids: true
+  keyword_planner: true
+  ads: true
+  targeting: true
