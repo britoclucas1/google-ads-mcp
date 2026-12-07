@@ -20,3 +20,4 @@ namespaces:
   keyword_planner: true
   ads: true
   targeting: true
+  removals: true

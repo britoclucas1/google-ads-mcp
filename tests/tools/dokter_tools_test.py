@@ -28,7 +28,7 @@ from google.auth.credentials import AnonymousCredentials
 
 from ads_mcp import change_log
 from ads_mcp import access
-from ads_mcp.tools import ads, asset_links, bids, budgets, campaigns, changes, keyword_planner, keywords, recommendations, shared_sets, targeting
+from ads_mcp.tools import ads, asset_links, campaign_create, removals, bids, budgets, campaigns, changes, keyword_planner, keywords, recommendations, shared_sets, targeting
 
 CID = "1234567890"
 
@@ -1514,3 +1514,182 @@ class SuggestAdGroupsTest(_Base):
         self.queries([])
         with self.assertRaisesRegex(ToolError, "not found"):
             keyword_planner.suggest_ad_groups(customer_id=CID, keywords=["a"], ad_group_ids=[7])
+
+
+# --- Pacote 5 (07/12/2026): campanha completa e remoções ---
+
+GROUP = {"name": "Robótica", "keywords": ["curso de robótica", "robótica infantil"],
+         "headlines": H, "descriptions": D, "final_url": "https://techers.com.br", "path1": "robotica"}
+
+
+class CreateCampaignTest(_Base):
+
+    def setUp(self):
+        super().setUp()
+        p = patch("ads_mcp.tools.campaign_create.resolve_locations",
+                  return_value=[("geoTargetConstants/1001773", "Uberlândia")])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _reads(self, existing=(), budgets=(), conversions=None):
+        out = ([NS(campaign=NS(id=1))] if existing else [],
+               [NS(campaign_budget=NS(name=b)) for b in budgets],
+               [NS(customer=NS(currency_code="BRL"))])
+        return out + ((list(conversions),) if conversions is not None else ())
+
+    def test_proposes_paused_campaign_in_one_request(self):
+        self.queries(*self._reads(budgets=["Orçamento — Teste"]))
+        out = json.loads(campaign_create.create_search_campaign(
+            customer_id=CID, name="Teste", daily_budget=30, locations=["Uberlândia"],
+            ad_groups=[GROUP], max_cpc=4, negative_keywords=["gratuito", "robótica"]))
+        req = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"]
+        self.assertTrue(req.validate_only)
+        ops = req.mutate_operations
+        budget, camp = ops[0].campaign_budget_operation.create, ops[1].campaign_operation.create
+        self.assertEqual(budget.name, "Orçamento — Teste (2)")
+        self.assertEqual(budget.amount_micros, 30_000_000)
+        self.assertEqual(camp.status, self.real.enums.CampaignStatusEnum.PAUSED)
+        self.assertFalse(camp.network_settings.target_content_network)
+        self.assertEqual(camp.target_spend.cpc_bid_ceiling_micros, 4_000_000)
+        self.assertEqual(camp.geo_target_type_setting.positive_geo_target_type,
+                         self.real.enums.PositiveGeoTargetTypeEnum.PRESENCE)
+        kinds = [o._pb.WhichOneof("operation") for o in ops]
+        self.assertEqual(kinds.count("ad_group_criterion_operation"), 2)
+        self.assertEqual(kinds.count("ad_group_ad_operation"), 1)
+        self.assertIn("PAUSADA", out["summary"])
+        self.assertIn("bloqueiam curso de robótica, robótica infantil", out["summary"])
+        self.assertEqual(self.log(), [])
+
+    def test_needs_confirm_and_logs(self):
+        args = dict(customer_id=CID, name="Teste", daily_budget=30, locations=["Uberlândia"], ad_groups=[GROUP])
+        self.queries(*self._reads(), *self._reads())
+        checksum = json.loads(campaign_create.create_search_campaign(**args))["checksum"]
+        with self.assertRaisesRegex(ToolError, "confirm_apply=True"):
+            campaign_create.create_search_campaign(**args, validate_only=False, checksum=checksum)
+        resp = MagicMock()
+        resp.mutate_operation_responses = [MagicMock(), NS(campaign_result=NS(resource_name=f"customers/{CID}/campaigns/555"))]
+        self.services["GoogleAdsService"].mutate.return_value = resp
+        out = campaign_create.create_search_campaign(**args, validate_only=False, checksum=checksum, confirm_apply=True)
+        self.assertIn("PAUSADA (555)", out)
+        self.assertEqual(self.log()[0]["depois"]["grupos"][0]["nome"], "Robótica")
+
+    def test_refusals(self):
+        self.queries(*self._reads(existing=True))
+        with self.assertRaisesRegex(ToolError, "already exists"):
+            campaign_create.create_search_campaign(customer_id=CID, name="Teste", daily_budget=30,
+                                                   locations=["Uberlândia"], ad_groups=[GROUP])
+        with self.assertRaisesRegex(ToolError, "locations"):
+            campaign_create.create_search_campaign(customer_id=CID, name="T", daily_budget=30,
+                                                   locations=[], ad_groups=[GROUP])
+        with self.assertRaisesRegex(ToolError, "MANUAL_CPC needs"):
+            campaign_create.create_search_campaign(customer_id=CID, name="T", daily_budget=30,
+                                                   locations=["X"], ad_groups=[GROUP], bidding_strategy="MANUAL_CPC")
+
+    def test_conversions_warning(self):
+        self.queries(*self._reads(conversions=[]))
+        out = json.loads(campaign_create.create_search_campaign(
+            customer_id=CID, name="T", daily_budget=30, locations=["X"], ad_groups=[GROUP],
+            bidding_strategy="MAXIMIZE_CONVERSIONS", target_cpa=40))
+        self.assertIn("nenhuma ação de conversão", out["summary"])
+
+
+def _agk(ag, crit, text, negative=False, status="ENABLED"):
+    return NS(ad_group=NS(id=ag, name="Robótica"), campaign=NS(name="NOV26"), ad_group_criterion=NS(
+        criterion_id=crit, negative=negative, status=_enum(status),
+        keyword=NS(text=text, match_type=_enum("PHRASE")), cpc_bid_micros=0))
+
+
+class RemoveKeywordsTest(_Base):
+
+    def test_needs_confirm_before_reading(self):
+        with self.assertRaisesRegex(ToolError, "confirm_apply=True"):
+            removals.remove_ad_group_keywords(customer_id=CID, keywords=["7~1"], validate_only=False, checksum="x")
+        self.services["GoogleAdsService"].search_stream.assert_not_called()
+
+    def test_propose_and_warn_last_keyword(self):
+        self.queries([_agk(7, 1, "robótica"), _agk(7, 2, "grátis", negative=True)])
+        out = json.loads(removals.remove_ad_group_keywords(customer_id=CID, keywords=["7~1"]))
+        req = self.services["AdGroupCriterionService"].mutate_ad_group_criteria.call_args.kwargs["request"]
+        self.assertEqual(req.operations[0].remove, f"customers/{CID}/adGroupCriteria/7~1")
+        self.assertIn("fica sem nenhuma palavra-chave ativa", out["summary"])
+        self.assertIn("não tem desfazer", out["summary"])
+
+    def test_missing_refused_and_apply_logs(self):
+        self.queries([_agk(7, 1, "robótica")])
+        with self.assertRaisesRegex(ToolError, "already removed"):
+            removals.remove_ad_group_keywords(customer_id=CID, keywords=["7~9"])
+        rows = [_agk(7, 1, "robótica"), _agk(7, 3, "curso")]
+        self.queries(rows, rows)
+        args = dict(customer_id=CID, keywords=["7~1"])
+        checksum = json.loads(removals.remove_ad_group_keywords(**args))["checksum"]
+        self.services["AdGroupCriterionService"].mutate_ad_group_criteria.return_value = _resp("r")
+        removals.remove_ad_group_keywords(**args, validate_only=False, checksum=checksum, confirm_apply=True)
+        self.assertEqual(self.log()[0]["antes"]["palavra"], "robótica")
+
+
+def _ccr(crit, kind, negative=False, geo="", day=None):
+    return NS(campaign=NS(name="NOV26"), campaign_criterion=NS(
+        criterion_id=crit, type_=_enum(kind), negative=negative, bid_modifier=None,
+        keyword=NS(text="sesi", match_type=_enum("PHRASE")),
+        location=NS(geo_target_constant=geo),
+        proximity=NS(radius=5.0, address=NS(street_address="Av. X", city_name="Uberlândia")),
+        ad_schedule=NS(day_of_week=_enum(day or "MONDAY"), start_hour=8, start_minute=_enum("ZERO"),
+                       end_hour=18, end_minute=_enum("THIRTY"))))
+
+
+class RemoveCampaignCriteriaTest(_Base):
+
+    def test_last_location_and_schedule_warnings(self):
+        self.queries([_ccr(10, "LOCATION", geo="geoTargetConstants/1001590"), _ccr(11, "AD_SCHEDULE"),
+                      _ccr(12, "KEYWORD", negative=True)],
+                     [NS(geo_target_constant=NS(id=1001590, canonical_name="Uberlandia,Brazil"))])
+        out = json.loads(removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[10, 11, 12]))
+        self.assertIn("aparecer em todos os lugares", out["summary"])
+        self.assertIn("rodar o tempo todo", out["summary"])
+        self.assertIn("Uberlandia,Brazil", out["summary"])
+        self.assertIn("seg 08:00–18:30", out["summary"])
+
+    def test_device_and_positive_keyword_refused(self):
+        self.queries([_ccr(30000, "DEVICE")])
+        with self.assertRaisesRegex(ToolError, "set_device_bid_adjustments"):
+            removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[30000])
+        self.queries([_ccr(5, "KEYWORD", negative=False)])
+        with self.assertRaisesRegex(ToolError, "positive keyword"):
+            removals.remove_campaign_criteria(customer_id=CID, campaign_id=9, criterion_ids=[5])
+
+
+def _sc(cid_, text, match="PHRASE"):
+    return NS(shared_criterion=NS(criterion_id=cid_, keyword=NS(text=text, match_type=_enum(match))))
+
+
+class RemoveFromListTest(_Base):
+
+    def test_terms_and_detach_in_one_request(self):
+        self.queries([_set(55, "Negativas", "NEGATIVE_KEYWORDS")],
+                     [_sc(1, "gratuito"), _sc(2, "emprego")],
+                     [NS(campaign=NS(id=9, name="NOV26"), campaign_shared_set=NS(status=_enum("ENABLED")))])
+        out = json.loads(removals.remove_from_negative_list(
+            customer_id=CID, shared_set=55, keywords=["Gratuito"], detach_campaign_ids=[9]))
+        ops = self.services["GoogleAdsService"].mutate.call_args.kwargs["request"].mutate_operations
+        self.assertEqual(ops[0].shared_criterion_operation.remove, f"customers/{CID}/sharedCriteria/55~1")
+        self.assertEqual(ops[1].campaign_shared_set_operation.remove, f"customers/{CID}/campaignSharedSets/9~55")
+        self.assertIn("A lista continua existindo", out["summary"])
+
+    def test_term_not_in_list(self):
+        self.queries([_set(55, "Negativas", "NEGATIVE_KEYWORDS")], [_sc(1, "gratuito")])
+        with self.assertRaisesRegex(ToolError, "not in"):
+            removals.remove_from_negative_list(customer_id=CID, shared_set=55, keywords=["sesi"])
+
+
+class RemoveAssetLinksTest(_Base):
+
+    def test_removes_every_field_type_and_lists_not_linked(self):
+        self.queries([_asset(71, "SITELINK", "Aula grátis"), _asset(72, "CALLOUT", "+2500 alunos")],
+                     [NS(campaign=NS(id=9, name="NOV26"), asset=NS(id=71),
+                         campaign_asset=NS(field_type=_enum("SITELINK"), status=_enum("ENABLED")))])
+        out = json.loads(removals.remove_asset_links(
+            customer_id=CID, level="CAMPAIGN", asset_ids=[71, 72], target_ids=[9]))
+        req = self.services["CampaignAssetService"].mutate_campaign_assets.call_args.kwargs["request"]
+        self.assertEqual([o.remove for o in req.operations], [f"customers/{CID}/campaignAssets/9~71~SITELINK"])
+        self.assertEqual(len(out["not_linked"]), 1)
+        self.assertIn("continuam na conta", out["summary"])

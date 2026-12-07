@@ -45,6 +45,7 @@ ALL_CATEGORIES = [
     "keyword_planner",
     "ads",
     "targeting",
+    "removals",
 ]
 
 

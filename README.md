@@ -58,13 +58,24 @@ depois `validate_only=False` com o `checksum`):
   antes de `keywords_add_keywords`.
   As quatro do Planejador precisam do nível **Básico** da API (aprovado em 07/12/2026); no nível
   Exploração o Google recusa e a mensagem explica.
+- `campaigns_create_search_campaign`: campanha de pesquisa completa numa requisição só (orçamento
+  próprio, só Google Pesquisa, idioma, locais com "só presença", negativas, grupos com palavras e um
+  anúncio responsivo cada). Nasce **sempre pausada**; aplicar pede `confirm_apply=True`. Recusa nome
+  repetido; avisa negativa que bloqueia palavra do próprio grupo e Maximizar conversões sem ação de
+  conversão ativa.
+- `removals_remove_ad_group_keywords`, `removals_remove_campaign_criteria` (negativas, locais,
+  exclusões, raio, horários; aparelho não), `removals_remove_from_negative_list` (termos e/ou
+  desligar a lista de campanhas; a lista fica) e `removals_remove_asset_links` (a extensão fica na
+  conta): **remoção sem desfazer**. Aplicar pede `confirm_apply=True`; o registro guarda como cada
+  item era. Avisam quando o grupo fica sem palavra ativa, a campanha fica sem local (aparece em todo
+  lugar) ou sem horário (roda o tempo todo). Campanha, grupo e anúncio nunca são removidos (pausar).
 - `changes_list_recent_changes`: lê o registro de alterações.
 
 **Quem pode usar:** `GOOGLE_ADS_MCP_ALLOWED_EMAILS` (e-mails e/ou `@dominio`, separados por
 vírgula) limita as chamadas às contas Google da equipe. Vazio = sem limite. É lida a cada chamada:
 ligar só pede reiniciar o container, não um login novo.
 
-Nenhuma ferramenta do fork apaga ou remove nada. Limite de 200 itens por chamada.
+Só as `removals_*` removem algo, e só com `confirm_apply=True`; as demais nunca apagam. Limite de 200 itens por chamada.
 
 O checksum fica preso ao estado lido na proposta (status, valor atual, o que já existe): se a conta mudou antes da
 confirmação, nada é aplicado. Cada alteração aplicada vira uma linha JSON em

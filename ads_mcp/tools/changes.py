@@ -36,7 +36,7 @@ def list_recent_changes(
     terms added, applied to campaigns), dismissed recommendations, asset links,
     campaign/ad group/ad status, CPC bids, campaign bid targets, budgets, applied
     recommendations, new responsive search ads, ad schedule, locations and device
-    bid adjustments.
+    bid adjustments, new campaigns and removals (with how the item was).
 
     Only changes made through this server's write tools are listed (date in UTC and
     Brasília time, account, item, before, after, user). Proposals that were never
