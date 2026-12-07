@@ -1461,3 +1461,56 @@ class AllowedEmailsTest(unittest.TestCase):
                 self.assertEqual(asyncio.run(mw.on_call_tool(None, nxt)), "ok")
         with patch.dict(os.environ, {access.ALLOWED_EMAILS_ENV_VAR: ""}):
             self.assertEqual(asyncio.run(mw.on_call_tool(None, nxt)), "ok")
+
+
+class ForecastTest(_Base):
+
+    def test_builds_request_and_returns_totals(self):
+        self.queries([NS(customer=NS(currency_code="BRL"))])
+        svc = self.services["KeywordPlanIdeaService"]
+        svc.generate_keyword_forecast_metrics.return_value = NS(campaign_forecast_metrics=NS(
+            clicks=300.0, cost_micros=1_500_000_000, average_cpc_micros=5_000_000,
+            conversions=0.0, average_cpa_micros=0))
+        out = keyword_planner.forecast_campaign(
+            customer_id=CID, keywords=["rinoplastia", "Rinoplastia "], daily_budget=50, max_cpc=6)
+        req = svc.generate_keyword_forecast_metrics.call_args.kwargs["request"]
+        mc = req.campaign.bidding_strategy.maximize_clicks_bidding_strategy
+        self.assertEqual((mc.daily_target_spend_micros, mc.max_cpc_bid_ceiling_micros), (50_000_000, 6_000_000))
+        self.assertEqual(len(req.campaign.ad_groups[0].keywords), 1)
+        self.assertEqual(req.currency_code, "BRL")
+        self.assertEqual(out["cliques_por_dia"], 10.0)
+        self.assertEqual(out["custo"], "1500.00")
+        self.assertIsNone(out["cpa_medio"])
+
+    def test_strategy_rules(self):
+        with self.assertRaisesRegex(ToolError, "MANUAL_CPC needs"):
+            keyword_planner.forecast_campaign(customer_id=CID, keywords=["a"], daily_budget=50,
+                                              bidding_strategy="MANUAL_CPC")
+        with self.assertRaisesRegex(ToolError, "does not take"):
+            keyword_planner.forecast_campaign(customer_id=CID, keywords=["a"], daily_budget=50,
+                                              bidding_strategy="MAXIMIZE_CONVERSIONS", max_cpc=3)
+        with self.assertRaisesRegex(ToolError, "between 7 and 365"):
+            keyword_planner.forecast_campaign(customer_id=CID, keywords=["a"], daily_budget=50, days=3)
+        self.services["KeywordPlanIdeaService"].generate_keyword_forecast_metrics.assert_not_called()
+
+
+class SuggestAdGroupsTest(_Base):
+
+    def test_groups_by_suggested_ad_group(self):
+        self.queries([NS(ad_group=NS(id=7, name="Robótica"), campaign=NS(name="NOV26")),
+                      NS(ad_group=NS(id=8, name="Desenho"), campaign=NS(name="NOV26"))])
+        self.services["KeywordPlanIdeaService"].generate_ad_group_themes.return_value = NS(
+            ad_group_keyword_suggestions=[
+                NS(keyword_text="robô infantil", suggested_keyword_text="robô infantil",
+                   suggested_ad_group=f"customers/{CID}/adGroups/7"),
+                NS(keyword_text="pizza", suggested_keyword_text="", suggested_ad_group="")],
+            unusable_ad_groups=[])
+        out = keyword_planner.suggest_ad_groups(customer_id=CID, keywords=["robô infantil", "pizza"],
+                                                ad_group_ids=[7, 8])
+        self.assertEqual(list(out["sugestoes"].values()), [["robô infantil"]])
+        self.assertEqual(out["sem_grupo"], ["pizza"])
+
+    def test_unknown_group_refused(self):
+        self.queries([])
+        with self.assertRaisesRegex(ToolError, "not found"):
+            keyword_planner.suggest_ad_groups(customer_id=CID, keywords=["a"], ad_group_ids=[7])

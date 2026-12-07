@@ -50,8 +50,14 @@ depois `validate_only=False` com o `checksum`):
   Nas três de segmentação nada é removido e o resumo avisa quando a estratégia automática ignora
   o ajuste.
 - `keyword_planner_generate_keyword_ideas` e `keyword_planner_get_keyword_metrics` (só leitura):
-  ideias, volume mensal, concorrência e lance do topo por cidade. Precisam do nível **Básico** da
-  API; no nível Exploração o Google recusa e a mensagem explica.
+  ideias, volume mensal, concorrência e lance do topo por cidade.
+- `keyword_planner_forecast_campaign` (só leitura): previsão de cliques, custo, CPC e conversões de
+  uma campanha de pesquisa hipotética (palavras, orçamento diário, estratégia, cidade, dias) — para
+  dimensionar proposta de cliente novo. Não cria nada.
+- `keyword_planner_suggest_ad_groups` (só leitura): diz em qual grupo existente cada palavra cabe,
+  antes de `keywords_add_keywords`.
+  As quatro do Planejador precisam do nível **Básico** da API (aprovado em 07/12/2026); no nível
+  Exploração o Google recusa e a mensagem explica.
 - `changes_list_recent_changes`: lê o registro de alterações.
 
 **Quem pode usar:** `GOOGLE_ADS_MCP_ALLOWED_EMAILS` (e-mails e/ou `@dominio`, separados por
