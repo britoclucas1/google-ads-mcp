@@ -13,3 +13,5 @@ namespaces:
   keywords: true
   budgets: true
   changes: true
+  recommendations: true
+  shared_sets: true

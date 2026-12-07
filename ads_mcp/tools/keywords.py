@@ -16,6 +16,7 @@
 
 - ``add_negative_keywords``: negative keywords on a campaign or an ad group.
 - ``set_keyword_status``: pause or re-enable keywords.
+- ``add_keywords``: positive keywords in an ad group (warns about negatives).
 
 Both follow the server's Propose & Confirm workflow (``validate_only=True`` by
 default, then ``validate_only=False`` with the returned checksum) and write
@@ -464,3 +465,260 @@ def set_keyword_status(
     verb = "pausar" if status_v == "PAUSED" else "reativar"
     summary = f"Vai {verb} {len(to_change)} palavra(s)-chave."
     return du.with_summary(result, summary, already_in_status=unchanged)
+
+
+def _blocking_negative(keyword: str, neg_text: str, neg_match: str) -> bool:
+    """Whether a negative (text + match type) contains / blocks the keyword text.
+
+    Approximation of how negatives match: BROAD = every word of the negative is in
+    the keyword, any order; PHRASE = the words in sequence; EXACT = same text.
+    Comparison ignores case, not accents (negatives do not match close variants).
+    """
+    kw = keyword.lower().split()
+    neg = neg_text.lower().split()
+    if not neg:
+        return False
+    if neg_match == "EXACT":
+        return kw == neg
+    if neg_match == "PHRASE":
+        n = len(neg)
+        return any(kw[i : i + n] == neg for i in range(len(kw) - n + 1))
+    return set(neg) <= set(kw)
+
+
+@keywords_mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+)
+def add_keywords(
+    customer_id: str | int,
+    ad_group_id: str | int,
+    keywords: list[str],
+    match_type: MatchType = MatchType.PHRASE,
+    login_customer_id: str | int | None = None,
+    validate_only: bool = True,
+    checksum: str | None = None,
+) -> str:
+    """Adds keywords (positive, status ENABLED) to an ad group.
+
+    Keywords already in the ad group with the same text and match type (in any
+    status except removed) are skipped and reported. The simulation also WARNS,
+    without blocking, when a new keyword contains a negative of the campaign, of the
+    ad group or of a negative keyword list applied to the campaign. Every committed
+    keyword is written to the change log.
+
+    Propose & Confirm Workflow (`validate_only` and `checksum`):
+    1. Call with `validate_only=True` (the default). The Google Ads API validates the
+       request without changing anything and the tool returns a `summary`,
+       `change_items`, `negative_warnings` and a `checksum`.
+    2. Show them to the user and wait for explicit approval.
+    3. Only after approval, call again with `validate_only=False`, the exact same
+       parameters and the returned `checksum`. If one of the keywords was added in
+       between, the checksum no longer matches and nothing is applied.
+
+    Args:
+        customer_id: Google Ads customer ID of the account (digits).
+        ad_group_id: ID of the ad group.
+        keywords: Keyword texts, without match-type symbols. Up to 200 per call.
+        match_type: 'PHRASE' (default), 'EXACT' or 'BROAD'. Applies to every keyword.
+        login_customer_id: Optional manager customer ID for the login-customer-id header.
+        validate_only: True (default) only simulates and proposes. False commits and needs `checksum`.
+        checksum: Checksum returned by the previous `validate_only=True` call.
+    """
+    cid = du.require_id(customer_id, "customer_id")
+    agid = du.require_id(ad_group_id, "ad_group_id")
+    match_v = _value(match_type)
+    if match_v not in MatchType.__members__:
+        raise ToolError(
+            "Error: 'match_type' must be 'EXACT', 'PHRASE' or 'BROAD'."
+        )
+    texts = _normalize_texts(keywords)
+    if not texts:
+        raise ToolError("Error: 'keywords' must contain at least one text.")
+    if len(texts) > MAX_KEYWORDS_PER_CALL:
+        raise ToolError(
+            f"Error: at most {MAX_KEYWORDS_PER_CALL} keywords per call."
+        )
+
+    ga_client = utils.get_googleads_client(login_customer_id=login_customer_id)
+    ga_service = utils.get_googleads_service_from_client(
+        ga_client, "GoogleAdsService"
+    )
+    rows = du.run_query(
+        ga_service,
+        cid,
+        "SELECT ad_group.id, ad_group.name, ad_group.status, campaign.id, "
+        f"campaign.name, campaign.status FROM ad_group WHERE ad_group.id = {agid}",
+    )
+    if not rows:
+        raise ToolError(f"Error: ad group {agid} not found in account {cid}.")
+    row = rows[0]
+    camp_id = str(row.campaign.id)
+    target_label = (
+        f'Grupo "{row.ad_group.name}" ({agid}) da campanha '
+        f'"{row.campaign.name}" ({camp_id})'
+    )
+    if du.enum_name(row.ad_group.status) == "REMOVED":
+        raise ToolError(f"Error: {target_label} — the ad group was removed.")
+    if du.enum_name(row.campaign.status) == "REMOVED":
+        raise ToolError(f"Error: {target_label} — the campaign was removed.")
+
+    # Keywords of the ad group (positives to skip, negatives to warn about).
+    crit_rows = du.run_query(
+        ga_service,
+        cid,
+        "SELECT ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, "
+        "ad_group_criterion.status, ad_group_criterion.negative FROM ad_group_criterion "
+        f"WHERE ad_group.id = {agid} AND ad_group_criterion.type = KEYWORD "
+        "AND ad_group_criterion.status != REMOVED",
+    )
+    existing: dict[tuple[str, str], str] = {}
+    negatives: list[tuple[str, str, str]] = []  # (text, match, origin)
+    for r in crit_rows:
+        c = r.ad_group_criterion
+        key = (c.keyword.text.lower(), du.enum_name(c.keyword.match_type))
+        if c.negative:
+            negatives.append((c.keyword.text, key[1], "grupo"))
+        else:
+            existing[key] = du.enum_name(c.status)
+
+    for r in du.run_query(
+        ga_service,
+        cid,
+        "SELECT campaign_criterion.keyword.text, campaign_criterion.keyword.match_type "
+        f"FROM campaign_criterion WHERE campaign.id = {camp_id} "
+        "AND campaign_criterion.negative = TRUE AND campaign_criterion.type = KEYWORD",
+    ):
+        k = r.campaign_criterion.keyword
+        negatives.append((k.text, du.enum_name(k.match_type), "campanha"))
+
+    list_rows = du.run_query(
+        ga_service,
+        cid,
+        "SELECT shared_set.id, shared_set.name FROM campaign_shared_set "
+        f"WHERE campaign.id = {camp_id} AND campaign_shared_set.status = ENABLED "
+        "AND shared_set.type = NEGATIVE_KEYWORDS",
+    )
+    set_ids = sorted({str(r.shared_set.id) for r in list_rows})
+    if set_ids:
+        for r in du.run_query(
+            ga_service,
+            cid,
+            "SELECT shared_set.name, shared_criterion.keyword.text, "
+            "shared_criterion.keyword.match_type FROM shared_criterion "
+            f"WHERE shared_set.id IN ({', '.join(set_ids)}) "
+            "AND shared_criterion.type = KEYWORD",
+        ):
+            k = r.shared_criterion.keyword
+            negatives.append(
+                (k.text, du.enum_name(k.match_type), f'lista "{r.shared_set.name}"')
+            )
+
+    to_add = [t for t in texts if (t.lower(), match_v) not in existing]
+    skipped = [
+        t
+        + (
+            f" ({existing[(t.lower(), match_v)]})"
+            if existing[(t.lower(), match_v)] != "ENABLED"
+            else ""
+        )
+        for t in texts
+        if (t.lower(), match_v) in existing
+    ]
+    if not to_add:
+        raise ToolError(
+            f"Nothing to add: every keyword already exists as {match_v} in {target_label}."
+        )
+
+    warnings = [
+        f'"{t}" esbarra na negativa {nm} "{nt}" ({origin})'
+        for t in to_add
+        for nt, nm, origin in negatives
+        if _blocking_negative(t, nt, nm)
+    ]
+
+    match_enum = getattr(ga_client.enums.KeywordMatchTypeEnum, match_v)
+    status_enum = ga_client.enums.AdGroupCriterionStatusEnum.ENABLED
+    service = utils.get_googleads_service_from_client(
+        ga_client, "AdGroupCriterionService"
+    )
+    request = ga_client.get_type("MutateAdGroupCriteriaRequest")
+    request.customer_id = cid
+    for text in to_add:
+        op = ga_client.get_type("AdGroupCriterionOperation")
+        crit = op.create
+        crit.ad_group = f"customers/{cid}/adGroups/{agid}"
+        crit.status = status_enum
+        crit.keyword.text = text
+        crit.keyword.match_type = match_enum
+        request.operations.append(op)
+
+    operation_payload = {
+        "tool": "add_keywords",
+        "ad_group_id": agid,
+        "match_type": match_v,
+        # Only what does not exist now: a keyword added in between changes it.
+        "keywords": to_add,
+    }
+    change_items = [
+        pac.ChangeItem(
+            operation="CREATE",
+            entity_readable="Palavra-chave",
+            primary_key_readable=target_label,
+            field_readable=f"Palavra-chave ({match_v}, ENABLED)",
+            value_readable=text,
+            original_value_readable="(não existe)",
+        )
+        for text in to_add
+    ]
+
+    def _validate() -> None:
+        request.validate_only = True
+        service.mutate_ad_group_criteria(request=request)
+
+    def _commit() -> str:
+        request.validate_only = False
+        response = service.mutate_ad_group_criteria(request=request)
+        names = [r.resource_name for r in response.results]
+        for text, name in zip(to_add, names):
+            change_log.record_change(
+                tool="add_keywords",
+                customer_id=cid,
+                item=f'{target_label} — palavra-chave {match_v} "{text}"',
+                before="(não existia)",
+                after={
+                    "palavra_chave": text,
+                    "correspondencia": match_v,
+                    "status": "ENABLED",
+                },
+                result=name,
+            )
+        return (
+            f"Adicionadas {len(names)} palavra(s)-chave {match_v} em {target_label}: "
+            + ", ".join(f'"{t}"' for t in to_add)
+            + (f". Já existiam: {', '.join(skipped)}." if skipped else ".")
+        )
+
+    result = pac.propose_and_confirm(
+        customer_id=cid,
+        validate_only=validate_only,
+        checksum=checksum,
+        operation_payload=operation_payload,
+        change_items=change_items,
+        validate_fn=_validate,
+        commit_fn=_commit,
+        error_prefix="Failed to add keywords",
+    )
+    if not validate_only:
+        return result
+    summary = (
+        f"Vai adicionar {len(to_add)} palavra(s)-chave {match_v} (ativas) em "
+        f"{target_label}: " + ", ".join(f'"{t}"' for t in to_add) + "."
+    )
+    if warnings:
+        summary += (
+            f" Atenção: {len(warnings)} aviso(s) de negativa — a palavra pode não "
+            "rodar (ver negative_warnings)."
+        )
+    return du.with_summary(
+        result, summary, already_exist=skipped, negative_warnings=warnings
+    )

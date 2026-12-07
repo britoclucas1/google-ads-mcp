@@ -30,7 +30,10 @@ def list_recent_changes(
     customer_id: str | int | None = None,
     limit: int = 30,
 ) -> list[dict[str, Any]]:
-    """Lists the changes this server applied (negatives, keyword status, budgets), newest first.
+    """Lists the changes this server applied, newest first.
+
+    Covers negatives, keyword status, new keywords, negative keyword lists (created,
+    terms added, applied to campaigns), dismissed recommendations and budgets.
 
     Only changes made through this server's write tools are listed (date in UTC and
     Brasília time, account, item, before, after, user). Proposals that were never

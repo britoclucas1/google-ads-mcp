@@ -38,6 +38,8 @@ ALL_CATEGORIES = [
     "keywords",
     "budgets",
     "changes",
+    "recommendations",
+    "shared_sets",
 ]
 
 

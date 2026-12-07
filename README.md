@@ -11,9 +11,23 @@ depois `validate_only=False` com o `checksum`):
 - `budgets_propose_campaign_daily_budget`: só **propõe** o novo orçamento diário (atual, novo e %);
   aplica apenas com `validate_only=False`, o `checksum` **e** `confirm_apply=True`. Recusa
   orçamento compartilhado.
+- `keywords_add_keywords`: palavras-chave (ativas) num grupo, em frase por padrão; ignora e
+  informa as que já existem no grupo (mesmo texto e correspondência) e **avisa, sem bloquear**,
+  quando o texto esbarra numa negativa da campanha, do grupo ou de lista aplicada à campanha
+  (`negative_warnings`).
+- `shared_sets_upsert_negative_keyword_list`: cria a lista de negativas (SharedSet
+  `NEGATIVE_KEYWORDS`) se não existir e acrescenta os termos que faltam, numa requisição só;
+  nunca tira termo da lista.
+- `shared_sets_attach_to_campaigns`: aplica a lista (ID ou nome exato) às campanhas; ignora as que
+  já têm a lista e recusa campanha removida e lista de outro tipo.
+- `recommendations_dismiss_recommendations`: dispensa recomendações (nome do recurso ou ID). A API
+  não simula dispensa: a simulação só **lê** tipo, campanha e se já está dispensada. `allowed_types`
+  opcional recusa a chamada inteira se houver recomendação de outro tipo.
 - `changes_list_recent_changes`: lê o registro de alterações.
 
-O checksum fica preso ao estado lido na proposta (status, valor atual): se a conta mudou antes da
+Nenhuma ferramenta do fork apaga ou remove nada. Limite de 200 itens por chamada.
+
+O checksum fica preso ao estado lido na proposta (status, valor atual, o que já existe): se a conta mudou antes da
 confirmação, nada é aplicado. Cada alteração aplicada vira uma linha JSON em
 `GOOGLE_ADS_MCP_CHANGE_LOG` (padrão `/var/log/google-ads-mcp/alteracoes.jsonl`): data UTC e BRT,
 conta, item, antes, depois, resultado e usuário.
