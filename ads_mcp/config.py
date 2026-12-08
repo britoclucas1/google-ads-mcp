@@ -46,6 +46,7 @@ ALL_CATEGORIES = [
     "ads",
     "targeting",
     "removals",
+    "youtube",
 ]
 
 

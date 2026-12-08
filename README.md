@@ -70,6 +70,16 @@ depois `validate_only=False` com o `checksum`):
   item era. Avisam quando o grupo fica sem palavra ativa, a campanha fica sem local (aparece em todo
   lugar) ou sem horário (roda o tempo todo). Campanha, grupo e anúncio nunca são removidos (pausar).
 - `changes_list_recent_changes`: lê o registro de alterações.
+- **YouTube (só leitura, dados públicos)** — `youtube_search_videos`, `youtube_get_videos`,
+  `youtube_search_channels`, `youtube_get_channel`, `youtube_list_channel_videos` e
+  `youtube_get_comments`: busca de vídeos e canais, números (visualizações, curtidas,
+  comentários, engajamento, visualizações por dia), descrição e tags, vídeos de um canal
+  ordenados por data, visualizações ou `views_vs_channel_median` (Shorts comparados só com
+  Shorts) e comentários do público. Usam a **chave de API** `YOUTUBE_API_KEY` (YouTube Data
+  API v3 ativada no projeto), não o login: não mudam os escopos OAuth e ninguém precisa
+  reconectar. Cota padrão de 10.000 unidades/dia; cada busca (`search_*`) gasta 100, o resto
+  1 por página. Legendas, Analytics do próprio canal e envio de vídeo precisariam de escopo
+  OAuth do YouTube e ficaram de fora.
 
 **Quem pode usar:** `GOOGLE_ADS_MCP_ALLOWED_EMAILS` (e-mails e/ou `@dominio`, separados por
 vírgula) limita as chamadas às contas Google da equipe. Vazio = sem limite. É lida a cada chamada:
